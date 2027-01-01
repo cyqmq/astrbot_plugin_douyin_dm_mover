@@ -271,6 +271,36 @@
     "default": "",
     "description": "消息草稿布局（画布 blocks 坐标 JSON，编辑器暂存；勿手输）"
   },
+  "frontier_recover_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "断线重连后自动补拉遗漏私信（Desktop Frontier cmd=203/301；补拉历史走独立批处理，不触发实时路由转发）"
+  },
+  "frontier_recover_conversations": {
+    "type": "int",
+    "default": 50,
+    "description": "重连补拉检查的最近会话数（1-50）"
+  },
+  "frontier_recover_messages": {
+    "type": "int",
+    "default": 50,
+    "description": "重连补拉每会话拉取的历史消息条数（1-50）"
+  },
+  "frontier_http_timeout": {
+    "type": "int",
+    "default": 20,
+    "description": "Desktop IM HTTP protobuf 接口（cmd=203/301/2006）超时（秒）"
+  },
+  "frontier_cursor_persist": {
+    "type": "bool",
+    "default": true,
+    "description": "持久化 Frontier QoS2 游标与会话 checkpoint（frontier_cursors.json / frontier_checkpoints.json）"
+  },
+  "frontier_heartbeat_seconds": {
+    "type": "int",
+    "default": 15,
+    "description": "Frontier WebSocket 应用层心跳间隔（秒，发送文本 hi）"
+  },
   "ua": {
     "type": "string",
     "default": "",

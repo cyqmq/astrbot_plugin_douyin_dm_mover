@@ -1,40 +1,52 @@
-import { store, apiGet, apiPost, apiPostBody, toast, typeName, esc, fmtTs } from './store.js'
+import { store, apiGet, apiPost, apiPostBody, toast, esc } from './store.js'
 
 export async function refreshStatus() {
   const d = await apiGet('status')
-  store.status = d
-  store.authState = d.auth_state || 'idle'
-  store.authUid = d.self_uid || ''
+  store.status = d || {}
+  store.authState = (d && d.auth_state) || 'idle'
+  store.authUid = (d && d.self_uid) || ''
+  store.receiver = (d && d.receiver && typeof d.receiver === 'object') ? d.receiver : {}
+  store.recovery = (d && d.recovery && typeof d.recovery === 'object')
+    ? d.recovery
+    : (store.receiver.sync || {})
+  store.receiverUpdatedAt = Date.now()
 }
 
 export async function refreshSenders() {
   const d = await apiGet('senders')
-  store.senders = d.senders || []
+  store.senders = (d && d.senders) || []
 }
 
 export async function refreshRecords() {
   const d = await apiGet('records')
-  store.records = d.records || []
+  store.records = (d && d.records) || []
 }
 
 export async function refreshQr() {
   const d = await apiGet('qrcode')
-  store.qrDetail = d.detail || ''
-  store.qr = d.qr || ''
+  store.qrDetail = (d && d.detail) || ''
+  store.qr = (d && d.qr) || ''
 }
 
 export async function refreshLogs() {
   const d = await apiGet('logs')
-  store.logs = d.logs || []
+  store.logs = (d && d.logs) || []
 }
 
 export async function refreshAll() {
   await Promise.all([refreshStatus(), refreshSenders(), refreshRecords(), refreshQr(), refreshLogs()])
 }
 
+export async function triggerRecovery() {
+  const d = await apiPost('recovery')
+  toast((d && (d.detail || (d.ok ? '补拉完成' : '补拉失败'))) || '已触发补拉')
+  await refreshStatus()
+  return d
+}
+
 export async function loadConfig() {
   const d = await apiGet('config/get')
-  if (!d.config) return
+  if (!d || !d.config) return
   store.cfg = d.config
   store.schema = d.schema || {}
   // 迁移兼容：旧配置单 target → targets: [target]（多目标卡）
@@ -58,6 +70,7 @@ export async function saveConfig(cfg, opts) {
   // 兜底：JSON 深拷贝剥离 Vue 响应式 Proxy（postMessage structured clone 无法克隆 Proxy）
   const d = await apiPostBody('config/set', { config: JSON.parse(JSON.stringify(cfg)), no_reload: !!(opts && opts.no_reload) })
   if (!(opts && opts.silent)) toast(d.ok ? '已保存' : (d.detail || '保存失败'))
+  return d
 }
 
 // 实时静默保存：只落盘不重载（防高频 reload）；供路由页自动保存用
@@ -96,8 +109,8 @@ export async function loadFriends(refresh) {
   store.friendsDetail = ''
   const d = await apiGet(refresh ? 'friends?refresh=1' : 'friends')
   store.friendsLoading = false
-  if (d.detail) store.friendsDetail = d.detail
-  store.friends = d.friends || []
+  if (d && d.detail) store.friendsDetail = d.detail
+  store.friends = (d && d.friends) || []
   store.friendsLoadedAt = Date.now()
 }
 
@@ -105,13 +118,13 @@ export async function loadSourceGroups(refresh) {
   store.sourceGroupsLoading = true
   const d = await apiGet(refresh ? 'source_groups?refresh=1' : 'source_groups')
   store.sourceGroupsLoading = false
-  store.sourceGroups = d.groups || []
+  store.sourceGroups = (d && d.groups) || []
   store.sourceGroupsLoadedAt = Date.now()
 }
 
 export async function loadUmOs() {
   const d = await apiGet('umos')
-  store.umos = d.umos || []
+  store.umos = (d && d.umos) || []
 }
 
 export async function followFriend(f) {
@@ -133,8 +146,8 @@ export async function loadGroups(platformId) {
   const q = platformId ? ('?platform_id=' + encodeURIComponent(platformId)) : ''
   const d = await apiGet('groups' + q)
   store.groupsLoading = false
-  if (d.detail) store.groupsDetail = d.detail
-  store.groups = d.groups || []
+  if (d && d.detail) store.groupsDetail = d.detail
+  store.groups = (d && d.groups) || []
   store.groupsPlatform = platformId || ''
 }
 
@@ -143,8 +156,8 @@ export async function loadPlatforms() {
   store.platformsDetail = ''
   const d = await apiGet('platforms')
   store.platformsLoading = false
-  if (d.detail) store.platformsDetail = d.detail
-  store.platforms = d.platforms || []
+  if (d && d.detail) store.platformsDetail = d.detail
+  store.platforms = (d && d.platforms) || []
 }
 
 export function pill(k, cls, v) {

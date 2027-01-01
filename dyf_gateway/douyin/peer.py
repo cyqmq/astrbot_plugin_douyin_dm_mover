@@ -27,14 +27,22 @@ def resolve_peer(conversation_id: str, self_uid: int | None) -> str | None:
     return b if a == self_s else a
 
 
-def resolve_conv(conversation_id: str) -> tuple[int, str | None]:
-    r"""按 conversation_id 形态判定会话类型。
+def resolve_conv(
+    conversation_id: str, declared_type: int | None = None
+) -> tuple[int, str | None]:
+    r"""判定会话类型：优先协议透传的 conversation_type，缺失时按形态兜底。
 
-    alemonjs receiver.js 推断规则：纯数字 `^\d+$` → 群聊(type=2, group_id=该值)；
-    `0:1:uid:secuid` → 单聊(type=1, group_id=None)。互斥、无歧义；形态不匹配
-    回退单聊(type=1)（兜底不丢消息）。
+    - 协议字段 conversation_type ∈ {1,2} 直接采信（1=单聊，2=群聊）。
+    - 兜底（旧 Web 帧/历史 raw 无该字段）：纯数字 `^\d+$` → 群聊(type=2)；
+      `0:1:uid:secuid` → 单聊(type=1)；形态不匹配回退单聊(type=1)。
     """
     cid = conversation_id or ""
+    try:
+        dtype = int(declared_type) if declared_type not in (None, "") else 0
+    except (TypeError, ValueError):
+        dtype = 0
+    if dtype in (1, 2):
+        return dtype, (cid or None) if dtype == 2 else None
     if cid and _CONV_NUMERIC.match(cid):
         return 2, cid
     return 1, None

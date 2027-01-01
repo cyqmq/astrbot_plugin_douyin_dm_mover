@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [1.51.0] - 2027-01-01
+
+### Added
+- **Desktop Frontier 接收协议（移植 `zhinjs/douyin-im`，MIT）**：新增 `dyf_gateway/douyin/frontier.py`
+  （Desktop 身份与 Frontier URL、LZ4 帧解压、QoS ACK、游标控制帧 16/32 与 QoS2 去重、`push_from_response` 500/503/504、
+  `message_raw` 转换、`FrontierReceiver` 阻塞式接收器与指数退避重连、`receiver_status_view` 状态视图）、
+  `dyf_gateway/douyin/im_http.py`（`ImHttpClient`：`cmd=203 /v2/message/get_by_user_init`、
+  `cmd=301 /v1/message/get_by_conversation`、`cmd=2006 /v1/conversation/list`）、
+  `dyf_gateway/douyin/frontier_sync.py`（`FrontierInboxSync`：首次 seed、重连补拉、checkpoint 持久化、十进制字符串比较）。
+  `dyf_gateway/douyin/vendored/proto.py` 新增 Frame/ACK/Request/Response 编解码与 LZ4 block 解压。
+- **断线补拉（历史批不转发）**：重连后按 checkpoint 补拉遗漏历史，经独立 `on_history_batch` 回调交付，
+  不进入实时路由转发；`gateway.py` / `worker.py` / `subprocess_gateway.py` 接入 `receiver_status` 与 `trigger_recovery()`。
+- **Frontier 配置项 6 个**：`frontier_recover_enabled`、`frontier_recover_conversations`、`frontier_recover_messages`、
+  `frontier_http_timeout`、`frontier_cursor_persist`、`frontier_heartbeat_seconds`（`_conf_schema.json` + `tests/test_schema.py`）。
+- **Dashboard API**：新增 `GET douyin_dm_mover/receiver`、`POST douyin_dm_mover/recovery`；`status` 保留旧字段并新增
+  `receiver`、`receiver_protocol`、`receiver_state`、`receiver_connected`、`recovery`（`tests/test_dashboard.py` 同步为 30 个唯一路由）。
+- **控制台 UI 全面重写**：深色侧栏 + 分组导航（工作台/配置/数据）+ 顶栏状态芯片 + 浅/深色主题切换 + 移动端底部导航与「更多」抽屉；
+  新增「接收通道」页（连接状态、帧/ACK/去重指标、游标、补拉统计、配置摘要、接收链路日志、立即补拉）；
+  重写总览、路由拓扑、监控、日志、好友、群聊、设置、登录面板与配置表单；保留模板卡 A/B/C/D 积木编辑与 Vue Flow 拓扑逻辑。
+- **测试**：新增 `tests/test_frontier.py`（帧/ACK/LZ4/游标/HTTP 编解码/补拉同步/转换透传），全量 `296 passed`。
+
+### Changed
+- **接收端切换**：`dyf_gateway/douyin/vendored/receiver.py` 改为 `FrontierReceiver as DouyinReceiver` 兼容导出，
+  保留旧构造/回调契约（`on_raw_message` / `on_status` / `on_frame` / `auto_reconnect`）；旧 Web 端点下线。
+- **转换层透传**：`message_raw` / `peer.resolve_conv` / `converter` 透传真实 `conversation_type`、`conversation_short_id`、
+  `server_message_id`、消息索引、`ext`、`property_list`、`reference_info`，保留旧正则兜底；content 兼容 dict / JSON 字符串 / bytes。
+- **登录态失效检测**：Frontier 关闭回调的 `status_code=` 解析后交给 `AuthFailureDetector`。
+- **补拉不阻塞实时接收**：`FrontierInboxSync` 网络请求不持锁，锁只在读写 checkpoint/stats 时短暂获取；补拉后同步 `seeded` 状态。
+- **状态视图**：`receiver_status_view` 补充 `opened` 字段；设备 query 的 `os_version`/`device_type`/`channel` 更贴近 Desktop 原生值。
+- `metadata.yaml` 版本升至 `1.51.0`；`README.md` / `DESIGN.md` / `LICENSE` 同步协议移植说明与 zhin-im MIT 归属。
+
 ## [1.50.0] - 2027-01-01
 
 ### Added

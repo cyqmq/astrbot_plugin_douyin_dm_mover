@@ -34,3 +34,10 @@ SOFTWARE.
    [z-mio/ParseHub](https://github.com/z-mio/ParseHub)（MIT License，
    Copyright (c) 2024 梓澪），保留上游版权与许可声明（详见 `video.py` 模块注释），
    MIT 许可文本见 https://github.com/z-mio/ParseHub/blob/master/LICENSE。
+
+3. `dyf_gateway/douyin/frontier.py`、`dyf_gateway/douyin/frontier_sync.py`、
+   `dyf_gateway/douyin/im_http.py` 以及 `dyf_gateway/douyin/vendored/proto.py` 中的
+   Frame/LZ4/ACK/Request/Response 编解码：移植自
+   [zhinjs/douyin-im](https://github.com/zhinjs/douyin-im)（MIT License，
+   Copyright (c) 2025-2026 Zhin.js contributors），保留上游版权与许可声明（详见各模块头部注释），
+   MIT 许可文本见 https://github.com/zhinjs/douyin-im/blob/main/LICENSE。

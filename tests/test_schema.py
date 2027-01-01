@@ -41,6 +41,12 @@ NEW_KEYS: dict[str, dict] = {
     "template_cards": {"type": "list", "default": []},
     "draft_layout": {"type": "string", "default": ""},
     "ua": {"type": "string", "default": ""},
+    "frontier_recover_enabled": {"type": "bool", "default": True},
+    "frontier_recover_conversations": {"type": "int", "default": 50},
+    "frontier_recover_messages": {"type": "int", "default": 50},
+    "frontier_http_timeout": {"type": "int", "default": 20},
+    "frontier_cursor_persist": {"type": "bool", "default": True},
+    "frontier_heartbeat_seconds": {"type": "int", "default": 15},
 }
 
 REQUIRED_KEYS = [
@@ -150,10 +156,10 @@ def test_required_code_keys_all_exist() -> None:
     assert not missing, f"schema 缺少代码所需键: {missing}"
 
 
-def test_metadata_version_is_semver_150() -> None:
+def test_metadata_version_is_semver_151() -> None:
     version = _metadata_version()
     assert SEMVER_RE.match(version), f"version 不是合法 semver: {version!r}"
-    assert version == "1.50.0"
+    assert version == "1.51.0"
 
 
 def test_main_no_hardcoded_old_version() -> None:

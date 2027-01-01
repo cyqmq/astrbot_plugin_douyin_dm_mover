@@ -265,7 +265,7 @@ function targetNode(t, i) {
 function edgeTo(id, s, t, cls, data) {
   return { id, source: s, target: t, type: 'bezier', animated: cls === 'hit', data,
     markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14 },
-    style: { stroke: '#0969da', strokeWidth: 2.2 } }
+    style: { stroke: 'var(--accent)', strokeWidth: 2.2 } }
 }
 function tcardNode(card, i) {
   const n = { id: 'tcard|' + card.id, type: 'template-card',
@@ -351,16 +351,20 @@ onMounted(() => {
 
 <template>
   <div class="vf-wrap">
-    <div class="bar" style="margin-bottom:10px">
-      <button class="ghost" @click="addSource">+ 添加来源</button>
-      <button class="ghost" @click="addRoute">+ 添加路由</button>
-      <button class="ghost" @click="addTemplateCard()">+ 添加模板卡</button>
-      <button class="ghost" @click="addTarget">+ 添加目标</button>
-      <span class="muted">{{ store.routes.length }} 条路由 · {{ store.templateCards.length }} 张模板卡 · {{ targetList.length }} 个目标 · 拖拽节点布局</span>
-      <span v-if="store.liveSavedAt" class="muted save-state">已保存 {{ store.liveSavedAt }}</span>
+    <div class="vf-toolbar">
+      <div class="bar">
+        <button class="ghost" @click="addSource">+ 添加来源</button>
+        <button class="ghost" @click="addRoute">+ 添加路由</button>
+        <button class="ghost" @click="addTemplateCard()">+ 添加模板卡</button>
+        <button class="ghost" @click="addTarget">+ 添加目标</button>
+      </div>
+      <div class="vf-toolbar-meta">
+        <span class="muted">{{ store.routes.length }} 条路由 · {{ store.templateCards.length }} 张模板卡 · {{ targetList.length }} 个目标</span>
+        <span v-if="store.liveSavedAt" class="badge badge-ok save-state">已保存 {{ store.liveSavedAt }}</span>
+      </div>
     </div>
-    <div class="bar" style="margin-bottom:10px">
-      <span class="muted">从连接桩拖动到另一个连接桩建立连接：来源 <strong>→</strong> 路由 <strong>→</strong> 目标；模板卡插在路由与目标之间（路由 <strong>→</strong> 模板卡 <strong>→</strong> 目标，该目标按模板卡渲染）。选中连线按 <kbd>Delete</kbd> 断开。</span>
+    <div class="vf-hint">
+      <span class="muted">从连接桩拖动建立连接：来源 <strong>→</strong> 路由 <strong>→</strong> 目标；模板卡可插在路由与目标之间（该目标按模板卡渲染）。选中连线按 <kbd>Delete</kbd> 断开，拖拽节点自动保存布局。</span>
     </div>
 
     <div class="topo tall">
@@ -373,7 +377,7 @@ onMounted(() => {
         <template #node-route="p"><RouteNode :data="p.data" /></template>
         <template #node-template-card="p"><TemplateCardNode :data="p.data" /></template>
         <template #node-target="p"><TargetNode :data="p.data" /></template>
-        <Background pattern-color="#e2e2e2" :gap="18" :size="1.2" />
+        <Background pattern-color="#94a3b8" :gap="18" :size="1.2" />
       </VueFlow>
     </div>
   </div>

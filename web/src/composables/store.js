@@ -4,11 +4,13 @@ import { reactive, computed } from 'vue'
 const V = window.AstrBotPluginView || window.AstrBotPluginPage
 
 export const toastMsg = reactive({ text: '', on: false })
+let toastTimer = null
 
 export function toast(msg) {
   toastMsg.text = msg || ''
   toastMsg.on = true
-  setTimeout(() => { toastMsg.on = false }, 2400)
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toastMsg.on = false }, 2400)
 }
 
 export async function apiGet(ep) {
@@ -57,24 +59,115 @@ function _splitQuery(ep) {
   return [path, params]
 }
 
+// ---- 主题 ----
+const THEME_KEY = 'dyf_theme'
+
+export function applyTheme(t) {
+  const theme = t === 'dark' ? 'dark' : 'light'
+  document.documentElement.dataset.theme = theme
+  store.theme = theme
+  try { localStorage.setItem(THEME_KEY, theme) } catch (_) { /* ignore */ }
+}
+
+export function toggleTheme() {
+  applyTheme(store.theme === 'dark' ? 'light' : 'dark')
+}
+
+export function initTheme() {
+  let saved = ''
+  try { saved = localStorage.getItem(THEME_KEY) || '' } catch (_) { /* ignore */ }
+  applyTheme(saved === 'dark' ? 'dark' : 'light')
+}
+
 // ---- 常量 ----
 export const TYPE_NAMES = { text: '文本', video_card: '视频卡片', image: '图片', emoji: '表情', voice: '语音', other: '其他' }
 export const typeName = t => TYPE_NAMES[t] || t || '其他'
 export const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
-export const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '—'
+export const fmtTs = ts => ts ? new Date(Number(ts) * 1000).toLocaleString('zh-CN', { hour12: false }) : '—'
+
+// 相对时间（秒/毫秒自动兼容）：刚刚 / N 分钟前 / 日期
+export const fmtRel = ts => {
+  if (!ts) return '—'
+  const ms = Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)
+  const diff = Date.now() - ms
+  if (diff < 0) return fmtTs(Math.floor(ms / 1000))
+  if (diff < 60e3) return '刚刚'
+  if (diff < 3600e3) return Math.floor(diff / 60e3) + ' 分钟前'
+  if (diff < 86400e3) return Math.floor(diff / 3600e3) + ' 小时前'
+  return fmtTs(Math.floor(ms / 1000))
+}
 
 export const ROUTE_TYPES = [['text', '文本'], ['video_card', '视频卡片'], ['image', '图片'], ['emoji', '表情'], ['voice', '语音'], ['other', '其他']]
 
+// ---- 图标（24x24 stroke path） ----
+export const ICONS = {
+  overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  receiver: 'M12 3v10m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 10a7 7 0 0 1 14 0M2 10a10 10 0 0 1 20 0',
+  monitor: 'M3 17l5-5 4 4 8-9M15 7h5v5',
+  logs: 'M5 5h14v14H5zM8 9h8M8 13h8M8 17h5',
+  routes: 'M5 6h6a3 3 0 0 1 3 3v6a3 3 0 0 0 3 3h2M16 15l3 3-3 3M5 6l3-3M5 6l3 3',
+  cards_test: 'M4 5h16v14H4zM4 9h16M8 5v14M8 14h8',
+  policy: 'M4 7h16M4 12h16M4 17h9',
+  settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1',
+  friends: 'M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 20v-1.5C2 16 5.3 14.5 8 14.5s6 1.5 6 4V20M16 14.5c2.8 0 6 1.5 6 4V20h-4',
+  groups: 'M12 3a9 9 0 1 0 9 9M12 3v9h9M8 13h8M8 17h5',
+  refresh: 'M20 11a8 8 0 1 0 2 5M20 4v7h-7',
+  sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
+  moon: 'M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z',
+  more: 'M6 12h.01M12 12h.01M18 12h.01',
+  menu: 'M4 7h16M4 12h16M4 17h16',
+  play: 'M8 5v14l11-7z',
+  check: 'M5 12l4 4L19 6',
+  close: 'M6 6l12 12M18 6L6 18',
+  bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
+  link: 'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1',
+  shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-4.5-4.5',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6'
+}
+
+export const NAV_GROUPS = [
+  {
+    label: '工作台',
+    items: [
+      ['overview', '总览'],
+      ['receiver', '接收通道'],
+      ['monitor', '监控'],
+      ['logs', '日志']
+    ]
+  },
+  {
+    label: '配置',
+    items: [
+      ['routes', '路由拓扑'],
+      ['cards_test', '模板卡'],
+      ['policy', '策略'],
+      ['settings', '设置']
+    ]
+  },
+  {
+    label: '数据',
+    items: [
+      ['friends', '好友'],
+      ['groups', '群聊']
+    ]
+  }
+]
+
+export const NAV_ITEMS = NAV_GROUPS.flatMap(g => g.items.map(([key, label]) => [key, label, ICONS[key] || ICONS.overview]))
+
 export const TITLES = {
-  overview: ['总览', '登录态与最近搬运概览'],
-  routes: ['路由', '转发路由表'],
-  cards_test: ['卡片', '几何装配模板（A/B/C/D 四区）'],
+  overview: ['总览', '登录态、接收链路与最近搬运概览'],
+  receiver: ['接收通道', 'Desktop Frontier 实时接收、游标与断线补拉'],
+  monitor: ['监控', '发信者与搬运明细'],
+  logs: ['日志', '插件运行日志'],
+  routes: ['路由拓扑', '来源 → 路由 → 目标 / 模板卡的可视化连线'],
+  cards_test: ['模板卡', '几何装配模板（A/B/C/D 四区积木编辑）'],
+  policy: ['策略', '限流 / 去重 / 重试 / 过滤 / 告警'],
+  settings: ['设置', '登录、接收、转发与运行配置'],
   friends: ['好友', '抖音好友列表与回关'],
-  groups: ['群聊', '抖音群列表与成员'],
-  policy: ['策略', '限流 / 去重 / 过滤 / 告警'],
-  monitor: ['监控', '发石者与搬运明细'],
-  logs: ['日志', '运行日志'],
-  settings: ['设置', '登录 / 转发 / 来源配置']
+  groups: ['群聊', '抖音群列表与成员']
 }
 
 export const LABELS = {
@@ -90,7 +183,13 @@ export const LABELS = {
   retry_interval_seconds: '重试间隔(秒)', retry_max_attempts: '重试次数上限',
   keyword_filters: '关键词过滤', alert_target: '告警目标', alert_only_once: '仅告警一次',
   qq_adapter_id: 'QQ 适配器', sources: '来源配置', routes: '路由表',
-  log_level: '日志级别'
+  log_level: '日志级别',
+  frontier_recover_enabled: '断线自动补拉', frontier_recover_conversations: '补拉会话数（1-50）',
+  frontier_recover_messages: '每会话补拉条数（1-50）', frontier_http_timeout: 'HTTP 超时（秒）',
+  frontier_cursor_persist: '游标持久化', frontier_heartbeat_seconds: '心跳间隔（秒）',
+  ua: 'User-Agent', video_detail_enabled: '视频详情解析', markdown_enabled: 'Markdown 渲染',
+  sanitize_body: '正文净化', require_peer: '必须识别对端',
+  senders_whitelist: '发信者白名单', senders_blacklist: '发信者黑名单'
 }
 export const lbl = k => LABELS[k] || k
 
@@ -109,17 +208,15 @@ export const POLICY_KEYS = ['rate_limit_global_enabled', 'rate_limit_global_max_
   'rate_limit_sender_max_per_min', 'dedup_enabled', 'dedup_window_seconds', 'retry_enabled',
   'retry_interval_seconds', 'retry_max_attempts', 'keyword_filters',
   'alert_target', 'alert_only_once', 'qq_adapter_id']
-export const SETTINGS_KEYS = ['douyin_cookies', 'douyin_web_protect', 'douyin_keys', 'self_uid', 'device_id',
-  'gateway_mode', 'login_backend', 'mfa_mode', 'login_timeout', 'login_mfa_timeout',
-  'auth_watchdog_minutes', 'auth_failure_close_codes', 'auth_failure_keywords',
-  'max_message_length', 'include_link', 'card_enabled', 'max_media_per_batch', 'header_template', 'default_target_group', 'sources',
-  'log_level']
 
 export const SETTINGS_GROUPS = [
-  ['登录', ['douyin_cookies', 'douyin_web_protect', 'douyin_keys', 'self_uid', 'device_id', 'login_backend', 'mfa_mode', 'login_timeout', 'login_mfa_timeout', 'auth_watchdog_minutes', 'auth_failure_close_codes', 'auth_failure_keywords']],
-  ['转发', ['max_message_length', 'include_link', 'card_enabled', 'max_media_per_batch', 'header_template', 'default_target_group', 'sources']],
-  ['运行', ['log_level']]
+  ['登录与账号', ['login_backend', 'mfa_mode', 'self_uid', 'device_id', 'login_timeout', 'login_mfa_timeout', 'auth_watchdog_minutes', 'auth_failure_close_codes', 'auth_failure_keywords', 'douyin_cookies', 'douyin_web_protect', 'douyin_keys']],
+  ['接收与补拉', ['frontier_recover_enabled', 'frontier_recover_conversations', 'frontier_recover_messages', 'frontier_http_timeout', 'frontier_cursor_persist', 'frontier_heartbeat_seconds', 'ua']],
+  ['转发与内容', ['max_message_length', 'include_link', 'card_enabled', 'max_media_per_batch', 'header_template', 'default_target_group', 'sources', 'markdown_enabled', 'sanitize_body', 'video_detail_enabled']],
+  ['过滤', ['require_peer', 'senders_whitelist', 'senders_blacklist']],
+  ['运行', ['gateway_mode', 'log_level']]
 ]
+
 export const POLICY_GROUPS = [
   ['限流', ['rate_limit_global_enabled', 'rate_limit_global_max_per_min', 'rate_limit_sender_enabled', 'rate_limit_sender_max_per_min']],
   ['去重', ['dedup_enabled', 'dedup_window_seconds']],
@@ -128,11 +225,21 @@ export const POLICY_GROUPS = [
   ['告警与适配', ['alert_target', 'alert_only_once', 'qq_adapter_id']]
 ]
 
+export const SETTINGS_KEYS = SETTINGS_GROUPS.flatMap(([, keys]) => keys)
+
 export const ST_MAP = {
   ok: ['ok', '已登录', '已连接'],
   expired: ['bad', '登录失效', '点击重新登录'],
   unknown: ['warn', '未知', '状态未知'],
   idle: ['idle', '未登录', '点击扫码登录']
+}
+
+export const RECEIVER_STATES = {
+  connected: ['ok', '实时接收中', 'Frontier WebSocket 已连接'],
+  connecting: ['warn', '连接中', '正在建立 Frontier 连接'],
+  disconnected: ['warn', '已断开', '等待自动重连'],
+  auth_expired: ['bad', '登录失效', '接收已停止，请重新登录'],
+  idle: ['idle', '未启动', '接收器空闲']
 }
 
 export const umoSplit = val => {
@@ -145,10 +252,15 @@ export const store = reactive({
   ready: false,
   isMobile: false,
   tab: 'overview',
+  theme: 'light',
   authState: 'idle',
   authUid: '',
   profile: { uid: '', nickname: '', avatar: '' },
   status: {},
+  receiver: {},
+  recovery: {},
+  receiverUpdatedAt: 0,
+  refreshBusy: false,
   senders: [],
   records: [],
   logs: [],
@@ -156,6 +268,7 @@ export const store = reactive({
   qrDetail: '',
   mfaCode: '',
   modalOpen: false,
+  moreOpen: false,
   friends: [],
   friendsDetail: '',
   friendsLoading: false,
@@ -179,7 +292,7 @@ export const store = reactive({
   cfg: {},
   schema: {},
   routes: [],
-  templateCards: [],          // 独立模板卡实体 [{id, enabled, templates:[模板名]}]（连接级：tgt_cards[umo]=id）
+  templateCards: [],
   liveSavedAt: '',
   floatLog: { enabled: false, open: false, logs: [], loading: false },
   auto: true,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -17,6 +18,9 @@ from ..base import MessageGateway
 from .converter import DouyinConverter
 from .detector import AuthFailureDetector
 from .device import resolve_device_id
+from .frontier import DESKTOP_PC_UA, receiver_status_view
+from .frontier_sync import FrontierInboxSync
+from .im_http import ImHttpClient
 from .login.alemonjs_py import DouyinHttpPy
 from .login.alemonjs_py_login import AlemonsPyLogin
 from .login.flow import LoginFlow
@@ -26,6 +30,8 @@ from .self_uid import SelfIdentityResolver
 from .vendored.auth import DouyinAuth
 from .vendored.receiver import DouyinReceiver
 from .video import fetch_aweme_detail
+
+_CLOSE_CODE_RE = re.compile(r"status_code=(\d+)")
 
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -59,6 +65,14 @@ class DouyinGateway(MessageGateway):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._msg_queue: asyncio.Queue = asyncio.Queue()
         self._event_queue: asyncio.Queue = asyncio.Queue()
+        # ---- Desktop Frontier 接收状态 / 断线补拉 ----
+        self._receiver_snapshot: dict = {}
+        self._sync: FrontierInboxSync | None = None
+        self._im_http_client: ImHttpClient | None = None
+        self._recovery_task: asyncio.Task | None = None
+        self._recovery_epoch = 0
+        self._has_opened = False
+        self._needs_catch_up = False
         self._state = AuthState.UNKNOWN
         self._last_qr_content: str | None = None
         self._last_frame_ts: float | None = None
@@ -251,8 +265,141 @@ class DouyinGateway(MessageGateway):
         else:
             logger.info(f"[dyf] self_uid = {self._self_uid}")
 
+    # ---- Desktop Frontier 接收器 / 补拉 ----
+    def _sync_options(self) -> dict:
+        return {
+            "recover_enabled": bool(self._config.get("frontier_recover_enabled", True)),
+            "recover_conversations": int(
+                self._config.get("frontier_recover_conversations", 50) or 50
+            ),
+            "recover_messages": int(
+                self._config.get("frontier_recover_messages", 50) or 50
+            ),
+            "persist": bool(self._config.get("frontier_cursor_persist", True)),
+        }
+
+    def _get_im_http_client(self) -> ImHttpClient | None:
+        if self._auth is None or not self._device_id:
+            return None
+        if self._im_http_client is None:
+            self._im_http_client = ImHttpClient(
+                self._get_http(),
+                self._device_id,
+                install_id=self._config.get("install_id") or None,
+                user_agent=self._config.get("ua") or DESKTOP_PC_UA,
+                timeout=float(self._config.get("frontier_http_timeout", 20) or 20),
+            )
+        return self._im_http_client
+
+    def _on_history_batch(self, raws: list[dict], thread: dict) -> None:
+        """断线补拉历史批回调：仅记录/推进游标，不进入实时消息队列（不触发路由转发）。"""
+        logger.info(
+            f"[dyf] 补拉历史批(不转发): conv={thread.get('conversation_id', '')} "
+            f"type={thread.get('conversation_type', '')} count={len(raws)}"
+        )
+
+    def _schedule_sync(self, reconnect: bool) -> None:
+        if self._loop is None or self._stopping or self._sync is None:
+            return
+        self._recovery_epoch += 1
+        epoch = self._recovery_epoch
+        if reconnect:
+            task = self._loop.create_task(self._run_recovery(epoch))
+        else:
+            task = self._loop.create_task(self._run_seed(epoch))
+        self._recovery_task = task
+
+    async def _run_seed(self, epoch: int) -> None:
+        sync, client = self._sync, self._get_im_http_client()
+        if sync is None or client is None:
+            return
+        try:
+            result = await asyncio.to_thread(sync.seed, client)
+            logger.info(
+                f"[dyf] Frontier checkpoint 初始化: threads={result.get('threads', 0)} "
+                f"checkpoints={result.get('checkpoints', 0)}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[dyf] Frontier checkpoint 初始化失败: {e}")
+        finally:
+            self._refresh_receiver_snapshot()
+
+    async def _run_recovery(self, epoch: int) -> None:
+        sync, client = self._sync, self._get_im_http_client()
+        if sync is None or client is None:
+            return
+        if epoch != self._recovery_epoch:
+            return
+        try:
+            result = await asyncio.to_thread(sync.recover, client, on_history_batch=self._on_history_batch)
+            if result.get("error"):
+                logger.warning(f"[dyf] Frontier 断线补拉失败: {result['error']}")
+            else:
+                logger.info(
+                    f"[dyf] Frontier 断线补拉完成: threads={result.get('threads', 0)} "
+                    f"messages={result.get('messages', 0)} batches={result.get('batches', 0)}"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[dyf] Frontier 断线补拉异常: {e}")
+        finally:
+            self._refresh_receiver_snapshot()
+
+    async def trigger_recovery(self) -> dict:
+        """手动触发一次断线补拉（Dashboard 按钮/排障）。"""
+        if self._sync is None or self._get_im_http_client() is None:
+            return {"ok": False, "detail": "接收器尚未启动或缺少 device_id"}
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return {"ok": False, "detail": "补拉任务进行中"}
+        self._recovery_epoch += 1
+        epoch = self._recovery_epoch
+        self._recovery_task = asyncio.create_task(self._run_recovery(epoch))
+        try:
+            await asyncio.wait_for(asyncio.shield(self._recovery_task), timeout=60)
+        except Exception:
+            pass
+        snap = self.receiver_status
+        sync = snap.get("sync") or {}
+        return {
+            "ok": not bool(sync.get("last_error")),
+            "detail": sync.get("last_error") or "补拉完成",
+            "result": {
+                "recovered_messages": sync.get("recovered_messages", 0),
+                "recovered_threads": sync.get("recovered_threads", 0),
+                "last_recovered": sync.get("last_recovered", 0),
+                "last_recover_ts": sync.get("last_recover_ts"),
+            },
+        }
+
+    def _refresh_receiver_snapshot(self) -> None:
+        if self._receiver is not None:
+            try:
+                self._receiver_snapshot = self._receiver.snapshot()
+            except Exception:
+                pass
+
+    @property
+    def receiver_status(self) -> dict:
+        self._refresh_receiver_snapshot()
+        sync_snap = self._sync.snapshot() if self._sync is not None else {}
+        return receiver_status_view(
+            self._receiver_snapshot,
+            sync_snap,
+            auth_expired=self._state == AuthState.EXPIRED,
+        )
+
     def _start_receiver(self) -> None:
         self._last_frame_ts = time.time()
+        self._has_opened = False
+        self._needs_catch_up = False
+        self._receiver_snapshot = {}
+        self._im_http_client = None
+        self._sync = FrontierInboxSync(
+            self._data_dir, **self._sync_options(), on_status=self._on_sync_status
+        )
         self._receiver = DouyinReceiver(
             sessionid=self._auth.sessionid,
             device_id=self._device_id,
@@ -262,6 +409,11 @@ class DouyinGateway(MessageGateway):
             on_status=self._on_status,
             on_frame=self._on_any_frame,
             auto_reconnect=True,
+            data_dir=self._data_dir,
+            install_id=self._config.get("install_id") or None,
+            heartbeat_interval=float(
+                self._config.get("frontier_heartbeat_seconds", 15) or 15
+            ),
         )
         self._thread = threading.Thread(
             target=self._receiver.start_blocking, name="dyf-douyin-ws", daemon=True
@@ -271,12 +423,18 @@ class DouyinGateway(MessageGateway):
     async def _stop_receiver(self) -> None:
         if self._receiver:
             self._receiver.stop()
+        if self._recovery_task is not None and not self._recovery_task.done():
+            self._recovery_task.cancel()
+        self._recovery_task = None
         thread = self._thread
         if thread and thread.is_alive():
             # join 移出事件循环：reload 期间同步阻塞会卡住 sm.reload + _pm_lock
             await asyncio.to_thread(thread.join, 5)
         self._receiver = None
         self._thread = None
+        self._sync = None
+        self._im_http_client = None
+        self._receiver_snapshot = {}
 
     # ---- 登录 / 登出 / MFA ----
     async def login(self, timeout: int = 300) -> None:
@@ -530,6 +688,12 @@ class DouyinGateway(MessageGateway):
 
     def _on_raw_message(self, raw: dict) -> None:
         self._last_frame_ts = time.time()
+        # 实时消息到达即推进 checkpoint（转换失败/跳过类型也推进，保持服务端游标语义）
+        if self._sync is not None:
+            try:
+                self._sync.advance_message(raw)
+            except Exception:
+                pass
         msg = self._converter.convert(raw)
         if msg is None:
             return
@@ -622,22 +786,57 @@ class DouyinGateway(MessageGateway):
             f"video_url={'有(' + str(len(msg.video_url)) + ')' if msg.video_url else '无'}"
         )
 
+    def _on_sync_status(self, kind: str, detail: str) -> None:
+        if kind == "error":
+            logger.warning(f"[dyf] Frontier 同步: {detail}")
+        else:
+            logger.info(f"[dyf] Frontier 同步: {detail}")
+        self._refresh_receiver_snapshot()
+
+    def _handle_receiver_open(self) -> None:
+        """接收器连接成功：首次 seed checkpoint，重连后触发断线补拉。"""
+        reconnect = self._has_opened and self._needs_catch_up
+        self._has_opened = True
+        if reconnect:
+            self._needs_catch_up = False
+            logger.info("[dyf] Frontier 重连成功，开始补拉遗漏消息")
+        elif self._sync is not None and self._sync.needs_seed():
+            logger.info("[dyf] Frontier 首次连接成功，初始化会话 checkpoint")
+        if self._loop is not None and not self._stopping:
+            try:
+                self._loop.call_soon_threadsafe(self._schedule_sync, reconnect)
+            except Exception:
+                pass
+
     def _on_status(self, kind: str, detail: str = "") -> None:
-        if kind in ("error", "close") and (
-            self._detector.check_error(detail) or self._detector.check_text(detail)
-        ):
-            logger.warning(f"[dyf] 连接失效判定: {kind} {detail}")
-            self._mark_auth_expired()
-            return
-        if kind == "reconnect":
+        self._refresh_receiver_snapshot()
+        if kind in ("error", "close"):
+            m = _CLOSE_CODE_RE.search(detail or "")
+            code = int(m.group(1)) if m else None
+            if (
+                (code is not None and self._detector.check_close(code, detail))
+                or self._detector.check_error(detail)
+                or self._detector.check_text(detail)
+            ):
+                logger.warning(f"[dyf] 连接失效判定: {kind} {detail}")
+                self._mark_auth_expired()
+                return
+        if kind == "open":
+            self._last_frame_ts = time.time()
+            self._handle_receiver_open()
+        elif kind == "reconnect":
+            self._needs_catch_up = True
             logger.info(f"[dyf] 连接重连中: {detail}")
             self._emit_event(GatewayEvent("reconnect", detail))
         elif kind == "close":
+            self._needs_catch_up = True
             logger.warning(f"[dyf] 连接断开: {detail}")
             self._emit_event(GatewayEvent("disconnect", detail))
         elif kind == "error":
             logger.warning(f"[dyf] 连接错误: {detail}")
             self._emit_event(GatewayEvent("error", detail))
+        elif kind == "info":
+            logger.debug(f"[dyf] Frontier: {detail}")
 
     def _mark_auth_expired(self) -> None:
         if self._state == AuthState.EXPIRED:
@@ -647,6 +846,7 @@ class DouyinGateway(MessageGateway):
         logger.error("[dyf] 检测到登录态失效，停止自动重连并告警")
         if self._receiver:
             self._receiver.auto_reconnect = False
+        self._refresh_receiver_snapshot()
 
     def _emit_event(self, ev: GatewayEvent) -> None:
         if self._loop is not None:

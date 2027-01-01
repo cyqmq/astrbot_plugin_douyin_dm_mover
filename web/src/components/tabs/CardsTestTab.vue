@@ -235,10 +235,10 @@ onMounted(loadTemplates)
 <style scoped>
 .cards-test-page {
   width: 100%;
-  height: calc(100vh - 120px);
-  min-height: 0;
+  height: calc(100vh - 96px);
+  min-height: 520px;
   box-sizing: border-box;
-  padding: 8px;
+  padding: 0;
 }
 /* 封闭外框：A 左贯穿全高；B/D 上排并排；C 下排横跨 B+D 宽 */
 .test-layout {

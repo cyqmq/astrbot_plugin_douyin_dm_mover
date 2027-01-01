@@ -21,6 +21,8 @@ class CoreMixin:
     def register(self) -> None:
         reg = self.context.register_web_api
         reg("douyin_dm_mover/status", self.status, ["GET"], "dyf 连接状态")
+        reg("douyin_dm_mover/receiver", self.receiver_status, ["GET"], "dyf 接收器状态（Frontier/补拉）")
+        reg("douyin_dm_mover/recovery", self.trigger_recovery, ["POST"], "dyf 手动触发断线补拉")
         reg("douyin_dm_mover/senders", self.senders, ["GET"], "dyf 最近发石者")
         reg("douyin_dm_mover/records", self.records, ["GET"], "dyf 最近搬运记录")
         reg("douyin_dm_mover/qrcode", self.qrcode, ["GET"], "dyf 登录二维码")
@@ -96,6 +98,10 @@ class CoreMixin:
         src = sources.get("douyin", {}) if isinstance(sources, dict) else {}
         if not isinstance(src, dict):
             src = {}
+        receiver = getattr(self.gateway, "receiver_status", None)
+        if not isinstance(receiver, dict):
+            receiver = {}
+        sync = receiver.get("sync") if isinstance(receiver.get("sync"), dict) else {}
         return {
             "auth_state": self.gateway.auth_state.value,
             "login_in_progress": bool(getattr(self.gateway, "login_in_progress", False)),
@@ -114,7 +120,31 @@ class CoreMixin:
             "login_backend_active": str(getattr(self.gateway, "_login_backend", "") or ""),
             "senders_count": len(fm.tracker.senders()),
             "records_count": len(fm.tracker.records()),
+            # ---- Desktop Frontier 接收器 / 断线补拉 ----
+            "receiver": receiver,
+            "receiver_protocol": str(receiver.get("protocol") or "desktop_frontier"),
+            "receiver_state": str(receiver.get("state") or "idle"),
+            "receiver_connected": bool(receiver.get("connected")),
+            "recovery": sync,
         }
+
+    async def receiver_status(self):
+        receiver = getattr(self.gateway, "receiver_status", None)
+        if not isinstance(receiver, dict):
+            receiver = {}
+        return {"ok": True, "receiver": receiver}
+
+    async def trigger_recovery(self):
+        fn = getattr(self.gateway, "trigger_recovery", None)
+        if fn is None:
+            return {"ok": False, "detail": "当前网关不支持手动补拉"}
+        try:
+            res = fn()
+            if asyncio.iscoroutine(res):
+                res = await res
+            return res if isinstance(res, dict) else {"ok": True, "detail": str(res)}
+        except Exception as e:
+            return {"ok": False, "detail": f"补拉失败: {e}"}
 
     async def senders(self):
         return {"senders": self.fm.tracker.senders()}

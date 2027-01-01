@@ -65,28 +65,54 @@ class DouyinConverter:
         except Exception:
             return None
 
+    @staticmethod
+    def _normalize_content(content) -> dict:
+        """content 兼容 dict / JSON 字符串 / bytes；无法解析为 dict 时返回 {}。"""
+        if isinstance(content, dict):
+            return content
+        if isinstance(content, (bytes, bytearray)):
+            content = bytes(content).decode("utf-8", errors="replace")
+        if isinstance(content, str) and content.strip():
+            try:
+                parsed = json.loads(content)
+            except Exception:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
     def convert(self, raw: dict) -> InboundMessage | None:
         msg_type = raw.get("message_type")
         if msg_type in _SKIP_TYPES:
             return None
-        content = raw.get("content") or {}
+        content = self._normalize_content(raw.get("content"))
         self_uid = self.self_uid
         conversation_id = raw.get("conversation_id", "")
         sender = raw.get("sender")
+        ext = raw.get("ext") if isinstance(raw.get("ext"), dict) else {}
+        share_item_id = str(
+            raw.get("share_item_id")
+            or ext.get("a:share_item_id")
+            or ext.get("s:share_item_id")
+            or content.get("share_item_id")
+            or ""
+        )
 
         mtype, text, media_urls, card = self._classify(
-            msg_type, content, str(raw.get("share_item_id", "") or "")
+            msg_type, content, share_item_id
         )
 
         # 临时诊断：非白名单消息（图片合集/分享卡等未知类型）dump 完整 raw，供定位后修复
         if mtype == MessageType.OTHER:
             logger.info(
-                f"[dyf] raw full: {json.dumps(raw, ensure_ascii=False)[:500]}"
+                f"[dyf] raw full: {json.dumps(raw, ensure_ascii=False, default=str)[:500]}"
             )
 
-        conv_type, group_id = resolve_conv(conversation_id)
+        conv_type, group_id = resolve_conv(
+            conversation_id, raw.get("conversation_type")
+        )
         if conv_type == 2:
-            # 群聊：group_id=纯数字 conversation_id，peer_id=发送者（群成员）
+            # 群聊：group_id=群 conversation_id，peer_id=发送者（群成员）
+            group_id = group_id or str(conversation_id or "") or None
             peer_id = str(sender) if sender is not None else None
         else:
             peer_id = resolve_peer(conversation_id, self_uid)

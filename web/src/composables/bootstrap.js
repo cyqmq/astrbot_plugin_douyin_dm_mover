@@ -1,4 +1,4 @@
-import { store } from './store.js'
+import { store, initTheme } from './store.js'
 import { refreshAll, loadConfig, loadPlatforms } from './actions.js'
 
 const V = window.AstrBotPluginView || window.AstrBotPluginPage
@@ -11,6 +11,7 @@ function trackViewport() {
 }
 
 export async function bootstrap() {
+  initTheme()
   if (!V) return
   trackViewport()
   await V.ready()

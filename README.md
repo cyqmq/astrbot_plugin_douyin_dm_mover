@@ -2,12 +2,19 @@
 
 把抖音账号收到的私信（文本、图片、表情、语音、视频卡片、图集）按配置路由自动搬运到指定 QQ 群。
 
-AstrBot 插件：以个人号登录态接入抖音私信（WebSocket / Protobuf，非官方），归一化并补全视频详情后，
-经路由表投递到 NapCat（`aiocqhttp`）或官方机器人（`qq_official`）群聊。支持单聊与群聊来源、多类型开关、
-去重、限流、关键词与发送者黑白名单、失败重试（保留投递配方与尝试次数）、登录态失效告警，以及内置 Web 配置台。
+AstrBot 插件：以个人号登录态接入抖音私信（Desktop Frontier：pbbp2 二进制帧 + LZ4 + QoS2 游标，非官方），
+归一化并补全视频详情后，经路由表投递到 NapCat（`aiocqhttp`）或官方机器人（`qq_official`）群聊。支持单聊与群聊来源、
+多类型开关、去重、限流、关键词与发送者黑白名单、失败重试（保留投递配方与尝试次数）、断线补拉、登录态失效告警，
+以及内置 Web 配置台（深色侧栏 + 主题切换 + 移动端底部导航）。
 
 ## 功能
 
+- **Desktop Frontier 接收通道**：移植 [zhinjs/douyin-im](https://github.com/zhinjs/douyin-im) 的 Desktop 协议（MIT），
+  `wss://frontier100-normal.zijieapi.com/ws/v2`（子协议 `pbbp2`）、15s 文本心跳 `hi`、QoS ACK、游标控制帧（frame_type 16/32）
+  与 QoS2 游标去重；单帧解码失败不中断连接，断线指数退避重连（1s→30s）。复用现有 `session.json` / `device.json` 登录态。
+- **游标持久化与断线补拉**：首次连接用 `cmd=203`（`/v2/message/get_by_user_init`）初始化每会话 checkpoint；
+  重连后用 `cmd=301`（`/v1/message/get_by_conversation`）补拉最近 N 个会话的遗漏历史（`cmd=2006` 拉群聊元数据），
+  补拉历史通过独立批处理回调交付，**不触发实时路由转发**。
 - **单聊 + 群聊来源**：同时识别抖音私聊与群聊消息；群聊按群号路由、可按群成员过滤，单聊按对端好友路由。
 - **多类型消息**：文本（`7`）、图片（`27`）、表情（`5`）、语音（`17`）、视频卡片（`8`）、图集分享（`77` / `110`）；
   已读回执等非消息类型（`50001` / `50002`）跳过。
@@ -25,7 +32,8 @@ AstrBot 插件：以个人号登录态接入抖音私信（WebSocket / Protobuf�
 - **登录态告警与登录恢复**：关闭码/关键字/静默看门狗判定登录态失效，告警一次并停止静默重连；
   支持 `/dyf login` 扫码、MFA 二次验证、登出与 Cookie 导入。
 - **网关模式**：`inprocess`（默认，线程）或 `subprocess`（独立子进程，崩溃隔离）。
-- **Web 配置台**：路由拓扑、模板/模板卡编辑、账户/好友/群列表、日志与监控（`views/status/`）。
+- **Web 配置台**：分组侧栏（工作台 / 配置 / 数据）、浅色/深色主题、接收通道页、路由拓扑、模板/模板卡编辑、
+  账户/好友/群列表、日志与监控（`views/status/`），移动端底部导航 + 更多抽屉。
 
 ## 安装
 
@@ -73,6 +81,12 @@ https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover
 | `video_detail_enabled` | 是否补拉视频详情（描述 + 封面，默认开） |
 | `retry_enabled` / `retry_interval_seconds` / `retry_max_attempts` | 失败重试开关、间隔（默认 1800 秒）与次数上限（默认 5，超限丢弃） |
 | `alert_only_once` | 登录态失效仅告警一次（默认开） |
+| `frontier_recover_enabled` | 断线重连后自动补拉遗漏私信（默认开；关闭时仅推进 checkpoint 不拉历史） |
+| `frontier_recover_conversations` | 补拉时检查的最近会话数（1-50，默认 50） |
+| `frontier_recover_messages` | 每个会话补拉的历史条数（1-50，默认 50） |
+| `frontier_http_timeout` | Desktop IM HTTP protobuf 接口（`cmd=203/301/2006`）超时秒数（默认 20） |
+| `frontier_cursor_persist` | 持久化 Frontier QoS2 游标与会话 checkpoint（默认开） |
+| `frontier_heartbeat_seconds` | Frontier WebSocket 应用层心跳间隔秒数（文本帧 `hi`，默认 15） |
 | `log_level` | 运行日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`），日志页按此过滤 |
 
 ### 路由 `routes`
@@ -131,8 +145,8 @@ https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover
 ## 登录与会话
 
 - **会话文件**：`session.json`（及 `device_id.json`、`self_uid.json`、`friends_cache.json`、`profile_cache.json`、
-  `logs.jsonl`、`failed_sends.json`）存于 AstrBot 数据目录 `data/plugin_data/douyin_dm_mover/`，
-  插件更新/重装不丢登录态。
+  `logs.jsonl`、`failed_sends.json`、`frontier_cursors.json`、`frontier_checkpoints.json`）存于 AstrBot 数据目录
+  `data/plugin_data/douyin_dm_mover/`，插件更新/重装不丢登录态与游标/checkpoint。
 - **旧目录迁移**：启动时若检测到旧版 `data/dyf/session.json` 或 `device.json` 且新目录不存在同名文件，
   会自动复制到新目录（失败只告警不阻断启动）。
 - **登录后端 `login_backend`**：
@@ -141,21 +155,32 @@ https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover
   - `douyin_spider`：回退到内置 vendored 登录层（`dyf_gateway/douyin/vendored/login/`）。
 - **MFA 二次验证（2046）**：`mfa_mode` 为 `auto_sms`（自动发短信）、`manual_command`（`/dyf mfa` 触发发码后
   再提交）、`alert_wait`（仅告警，等用户在抖音 App 完成验证）。验证码也可经 `/dyf mfa <code>` 喂入。
-- **登录态失效**：关闭码（默认 `4010,4011,4012`）、错误关键字（默认 `session,token,unauthorized,auth,login`）
-  或静默看门狗（默认 30 分钟无帧）判定失效后，停止自动重连并告警一次；重新 `/dyf login` 或更新
-  `douyin_cookies` 即可恢复。
+- **登录态失效**：关闭码（默认 `4010,4011,4012`；Frontier 关闭回调携带的 `status_code=` 也会解析）、
+  错误关键字（默认 `session,token,unauthorized,auth,login`）或静默看门狗（默认 30 分钟无帧）判定失效后，
+  停止自动重连并告警一次；重新 `/dyf login` 或更新 `douyin_cookies` 即可恢复。
 - **Web 端登录**：配置台也提供二维码展示/刷新、登录/登出、提交 MFA 与导入 www Cookie（`import_cookies`）。
 
 ## Web 配置台
 
-插件注册 `douyin_dm_mover/*` Web API，前端构建产物位于 `views/status/`（入口 `index.html`）。主要能力：
+插件注册 `douyin_dm_mover/*` Web API，前端构建产物位于 `views/status/`（入口 `index.html`）。
+新版控制台采用深色侧栏 + 分组导航（工作台 / 配置 / 数据）+ 顶栏状态芯片，支持浅色/深色主题切换，
+窄屏自动切换为底部导航 + 「更多」抽屉。主要能力：
 
+- **总览**：登录态、接收通道、路由/模板卡数量、搬运记录概览；搬运链路（接收 → 路由 → 模板卡 → 游标/补拉）状态一览与最近动态。
+- **接收通道**：Frontier 连接状态（`connected` / `connecting` / `disconnected` / `auth_expired` / `idle`）、
+  帧/消息/ACK/去重/解码错误/重连指标、游标文件与数量、断线补拉统计与配置摘要、接收链路日志，以及「立即补拉」按钮。
 - **路由拓扑**：来源卡、路由卡（匹配条件/目标）、模板卡实体节点、目标卡（简单/高级），连线即配置并自动保存。
-- **模板编辑**：积木画布与属性面板，实时预览，按模板 `msg_type`（markdown / media / auto）校验。
-- **模板卡**：独立实体，可归属路由并连接多个目标。
-- **账户/好友/群**：账户昵称头像、抖音好友列表（回关/取关）、机器人可访问 QQ 群与抖音源群列表。
-- **监控与日志**：连接状态、最近发送者、搬运记录（可清空）、登录二维码、运行日志（`LogRing` 环形缓冲，可按级别过滤）、插件重载。
+- **模板卡**：积木画布与属性面板，实时预览，按模板 `msg_type`（markdown / media / auto）校验；独立实体可归属路由并连接多个目标。
+- **策略**：限流 / 去重 / 重试 / 过滤 / 告警分组编辑。
+- **设置**：外观与高级（主题、高级目标卡、浮动调试日志）+ 登录与账号 / 接收与补拉 / 转发与内容 / 过滤 / 运行配置。
+- **监控与日志**：搬运记录与发信者明细（搜索、仅失败筛选、清空）、运行日志（级别筛选、搜索、复制筛选结果、清空）、
+  登录二维码、插件重载。
+- **好友 / 群聊**：抖音好友列表（回关、导入 www Cookie）、抖音源群列表与成员。
 - **调试浮窗**：`float_log_enabled` 开启后由插件页展示调试日志。
+
+新增 Web API：`GET douyin_dm_mover/receiver`（接收器 + 补拉状态快照）、`POST douyin_dm_mover/recovery`（手动触发补拉）；
+`GET douyin_dm_mover/status` 在保留旧字段的同时新增 `receiver`、`receiver_protocol`、`receiver_state`、
+`receiver_connected`、`recovery`。
 
 ## 开发与测试
 
@@ -173,14 +198,17 @@ cd web && npm ci && npm run build   # 前端构建，输出到 views/status
   `web` / `astrbot_path`）写入 `sys.modules`，并提供 `FakeContext`（记录 `send_message`、可注入失败）、
   `FakeGateway`、`make_msg` / `make_config` 工厂，使测试无需真实 AstrBot 环境即可运行。
 - **夹具**：`tests/conftest.py` 提供 `fake_context`、`fake_gateway`、`msg_factory`、`config_factory`。
-- **覆盖范围**：转换器分类、路由匹配与模板卡迁移、去重键优先级、目标归一化、模板渲染/校验、转发编排
-  （多目标/模板卡/分批/全失败告警/重试配方）、缓存与重试、Dashboard API（`config_get`/`templates_get` 等）。
+- **覆盖范围**：转换器分类与元数据透传、路由匹配与模板卡迁移、去重键优先级、目标归一化、模板渲染/校验、转发编排
+  （多目标/模板卡/分批/全失败告警/重试配方）、缓存与重试、Frontier 协议（Frame/LZ4/ACK/游标/HTTP 编解码/补拉同步）、
+  Dashboard API（`config_get`/`templates_get`/`receiver`/`recovery` 等）。
 - **CI**（`.github/workflows/ci.yml`）：`ruff check`、`compileall`、`pytest`，以及 `web/` 的 `npm ci` + `npm run build`。
 
 ## 说明与注意
 
-- **接入方式**：复用 [DouYin_Spider](https://github.com/cv-cat/DouYin_Spider) 的私信 WebSocket/Protobuf 协议
-  （最小子集内嵌于 `dyf_gateway/douyin/vendored/`），以个人号登录态连接，非官方推送。协议变更时优先更新 `vendored/` 与 `converter.py`。
+- **接入方式**：接收端已从旧 Web 端点切换为 Desktop Frontier 协议（`dyf_gateway/douyin/frontier.py` +
+  `vendored/proto.py` 的 Frame/LZ4/ACK 编解码 + `im_http.py` 的 `cmd=203/301/2006` + `frontier_sync.py` 的 checkpoint/补拉），
+  以个人号登录态连接，非官方推送。`vendored/receiver.py` 现仅为 `FrontierReceiver` 的兼容别名（保留旧构造/回调契约）。
+  协议变更时优先更新 `frontier.py` / `vendored/proto.py` / `im_http.py` 与 `converter.py`。
 - **`qq_official` 限制**：官方机器人仅支持群聊目标，配置与运行时会忽略/跳过私聊 UMO；`markdown_enabled` 仅对
   `qq_official` 生效。
 - **subprocess 模式**：独立子进程运行接收端，崩溃/内存泄漏不拖垮 AstrBot；`/dyf uid` 会实时下发到子进程。
@@ -192,8 +220,15 @@ cd web && npm ci && npm run build   # 前端构建，输出到 views/status
 - **插件本体**：MIT License（见 [LICENSE](LICENSE)，Copyright © 2026 contributors）。
 - **`vendored/` 例外**：`dyf_gateway/douyin/vendored/` 来自 DouYin_Spider（无开源许可、默认保留所有权利），
   **不在 MIT 许可范围内**，仅限学习与技术研究（详见 LICENSE 例外声明）。
+- **zhin-im 移植部分**：`frontier.py`、`frontier_sync.py`、`im_http.py` 以及 `vendored/proto.py` 中的
+  Frame/LZ4/ACK/Request/Response 编解码移植自 [zhinjs/douyin-im](https://github.com/zhinjs/douyin-im)
+  （MIT License，Copyright (c) 2025-2026 Zhin.js contributors），已在各模块头部保留版权与许可注释。
 
 ## 借鉴与致谢
+- **Desktop Frontier 协议实现**：移植自 [zhinjs/douyin-im](https://github.com/zhinjs/douyin-im)（MIT License，
+  Copyright (c) 2025-2026 Zhin.js contributors）的 `src/services/im/`（frame/lz4/credentials/desktop/transport/
+  frontier-cursors/ws-client/inbox 等）——Desktop 身份与 Frontier URL、`__lz4` 帧解压、QoS ACK、游标控制帧与去重、
+  push 解析、`cmd=203/301/2006` HTTP protobuf 调用。本插件为 Python 移植并接入既有会话/路由/投递体系。
 
 - **视频信息规范化**：摘取 [z-mio/ParseHub](https://github.com/z-mio/ParseHub) 的
   `parse_video_info`/`remove_video_watermark`（MIT License，Copyright (c) 2024 梓澪）内嵌到

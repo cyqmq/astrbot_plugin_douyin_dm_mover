@@ -46,6 +46,7 @@ class SubprocessGateway(MessageGateway):
         self._proc = None
         self._stopping = False
         self._last_frame_ts: float | None = None
+        self._receiver_status: dict = {}
         self._restart_delay = 2.0
         self._plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self._cfg_path = os.path.join(self._data_dir, "worker_config.json")
@@ -197,6 +198,11 @@ class SubprocessGateway(MessageGateway):
             self._last_frame_ts = time.time()
         elif kind == "status":
             d = obj.get("data") or {}
+            if d.get("kind") == "receiver":
+                snap = d.get("data")
+                if isinstance(snap, dict):
+                    self._receiver_status = dict(snap)
+                return
             self._on_status(d.get("kind", ""), d.get("detail", ""))
 
     def _on_status(self, kind: str, detail: str) -> None:
@@ -205,6 +211,8 @@ class SubprocessGateway(MessageGateway):
                 self._state = AuthState.EXPIRED
                 self._emit_event(GatewayEvent("auth_failure", detail))
                 logger.error(f"[dyf] 检测到登录态失效: {detail}")
+            if self._receiver_status:
+                self._receiver_status["state"] = "auth_expired"
             return
         if kind == "started":
             self._restart_delay = 2.0
@@ -220,6 +228,9 @@ class SubprocessGateway(MessageGateway):
             self._emit_event(GatewayEvent("disconnect", detail))
         elif kind == "error":
             self._emit_event(GatewayEvent("error", detail))
+        elif kind == "recovery":
+            logger.info(f"[dyf] Frontier 同步: {detail}")
+            self._emit_event(GatewayEvent("recovery", detail))
 
     def _emit_event(self, ev: GatewayEvent) -> None:
         try:
@@ -482,6 +493,34 @@ class SubprocessGateway(MessageGateway):
     @property
     def self_uid(self) -> int | None:
         return self._self_uid
+
+    @property
+    def receiver_status(self) -> dict:
+        """接收器 + 补拉同步状态（由 worker status 行同步）。"""
+        if self._receiver_status:
+            view = dict(self._receiver_status)
+            if self._state == AuthState.EXPIRED:
+                view["state"] = "auth_expired"
+            return view
+        return {
+            "protocol": "desktop_frontier",
+            "state": "auth_expired"
+            if self._state == AuthState.EXPIRED
+            else ("connecting" if self._proc is not None else "idle"),
+            "connected": False,
+            "sync": {},
+        }
+
+    async def trigger_recovery(self) -> dict:
+        """通知 worker 手动触发一次断线补拉。"""
+        if not self._proc or not self._proc.stdin:
+            return {"ok": False, "detail": "worker 未运行"}
+        try:
+            self._proc.stdin.write(b"recover\n")
+            await self._proc.stdin.drain()
+            return {"ok": True, "detail": "已通知 worker 触发补拉，结果稍后刷新"}
+        except Exception as e:
+            return {"ok": False, "detail": f"发送补拉指令失败: {e}"}
 
     async def set_self_uid(self, uid: int | None) -> None:
         self._self_uid = uid

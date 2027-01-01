@@ -262,6 +262,13 @@ class FakeGateway:
         self.mfa_codes: list[str] = []
         self.mfa_triggered = 0
         self.groups: list[dict] = []
+        self.receiver_status: dict = {
+            "protocol": "desktop_frontier",
+            "state": "connected",
+            "connected": True,
+            "sync": {},
+        }
+        self.recovery_calls = 0
 
     async def start(self):
         self.started = True
@@ -283,6 +290,10 @@ class FakeGateway:
 
     async def fetch_groups(self):
         return list(self.groups)
+
+    async def trigger_recovery(self):
+        self.recovery_calls += 1
+        return {"ok": True, "detail": "补拉完成"}
 
     def trigger_mfa_send(self):
         self.mfa_triggered += 1

@@ -21,6 +21,8 @@ from tests.helpers import FakeContext, FakeGateway, make_config
 # 拆分前 register() 逐条注册清单：(route, methods, desc, handler name)
 EXPECTED_REGISTRATIONS = [
     ("douyin_dm_mover/status", ("GET",), "dyf 连接状态", "status"),
+    ("douyin_dm_mover/receiver", ("GET",), "dyf 接收器状态（Frontier/补拉）", "receiver_status"),
+    ("douyin_dm_mover/recovery", ("POST",), "dyf 手动触发断线补拉", "trigger_recovery"),
     ("douyin_dm_mover/senders", ("GET",), "dyf 最近发石者", "senders"),
     ("douyin_dm_mover/records", ("GET",), "dyf 最近搬运记录", "records"),
     ("douyin_dm_mover/qrcode", ("GET",), "dyf 登录二维码", "qrcode"),
@@ -118,12 +120,12 @@ def test_register_routes_snapshot():
     ctx.register_web_api = recording_register
     api.register()
 
-    assert len(EXPECTED_ROUTE_KEYS) == 28
+    assert len(EXPECTED_ROUTE_KEYS) == 30
     assert set(ctx.api_routes) == EXPECTED_ROUTE_KEYS
-    assert len(ctx.api_routes) == 28
+    assert len(ctx.api_routes) == 30
     assert all(route.startswith("douyin_dm_mover/") for route, _ in ctx.api_routes)
     assert calls == EXPECTED_REGISTRATIONS
-    assert len(calls) == 29
+    assert len(calls) == 31
     assert [c[0] for c in calls].count("douyin_dm_mover/groups") == 2
 
 
@@ -156,11 +158,26 @@ def test_smoke_endpoints():
     async def run():
         st = await api.status()
         assert isinstance(st, dict)
-        for key in ("auth_state", "routes", "failed_cache"):
+        for key in (
+            "auth_state",
+            "routes",
+            "failed_cache",
+            "receiver",
+            "receiver_protocol",
+            "receiver_state",
+            "receiver_connected",
+            "recovery",
+        ):
             assert key in st
         assert st["auth_state"] == "ok"
         assert st["routes"] == 0
         assert st["failed_cache"] == 0
+        assert st["receiver_protocol"] == "desktop_frontier"
+
+        recv = await api.receiver_status()
+        assert recv["ok"] is True and isinstance(recv["receiver"], dict)
+        trig = await api.trigger_recovery()
+        assert isinstance(trig, dict)
 
         assert isinstance(await api.senders(), dict)
         assert isinstance(await api.records(), dict)

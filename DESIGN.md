@@ -2,14 +2,14 @@
 
 > 插件名：`astrbot_plugin_douyin_dm_mover`（短标识 `douyin_dm_mover`）
 > 目标平台：AstrBot（QQ 侧：NapCat / 官方 Bot 均可用）
-> 状态：**已实现，维护中；随 1.50.0 同步**
+> 状态：**已实现，维护中；随 1.51.0 同步**
 
 ---
 
 ## 0. 设计目标与非目标
 
 ### 目标
-- 抖音账号（个人号，WebSocket/Protobuf 非官方接入）收到的私信（单聊 + 群聊来源），自动转发到指定 QQ 群。
+- 抖音账号（个人号，Desktop Frontier：pbbp2 + LZ4 + QoS2 游标，非官方接入）收到的私信（单聊 + 群聊来源），自动转发到指定 QQ 群。
 - 不同**来源平台**、不同**消息类型**、不同**会话/发送者**可路由到**不同目标群**，每类消息可独立开关。
 - 后续新增平台 / 调整转发规则 / 替换协议实现时，**核心转发逻辑零改动**。
 - 登录态失效**主动告警**（不静默重连）；`self_uid` 可配置或自动获取并缓存；协议变更可**局部替换**。
@@ -24,16 +24,31 @@
 
 ## 1. 已验证的技术事实（源码级）
 
-### 1.1 抖音接入层（来源：`cv-cat/DouYin_Spider` 仓库）
+### 1.1 抖音接入层（1.51.0 起：Desktop Frontier，移植自 `zhinjs/douyin-im`，MIT）
 
-- 接入文件：`dy_apis/douyin_recv_msg.py`
-- WebSocket 端点：`wss://frontier-im.douyin.com/ws/v2`，`Sec-WebSocket-Protocol: binary, base64, pbbp2`
-- 协议：Protobuf 帧 `PushFrame` → `Response` → `body.new_message_notify.message`（`MessageBody`）
-- `MessageBody` 字段：`conversation_id`(str)、`conversation_type`(int)、`server_message_id`(int)、
-  `index_in_conversation`(int)、`conversation_short_id`(int)、`message_type`(int)、`sender`(int)、`content`(str, JSON)
-- `content` 是 **JSON 字符串，需二次 `json.loads`**
-- `auth.uid` 即 Bot 自身 uid；`start()` 是**阻塞循环**（`websocket-client.run_forever`），断线指数退避重连
-- 认证：`DouyinAuth.perepare_auth(cookies_str, web_protect_str, keys_str)`，`auth.cookie["sessionid"]` 作为 token
+> 旧的 `cv-cat/DouYin_Spider` Web 端点（`wss://frontier-im.douyin.com/ws/v2`，`PushFrame`/`binary,base64,pbbp2`）
+> 已下线，仅作为 `vendored/` 历史子集保留（`vendored/receiver.py` 现为 `FrontierReceiver` 的兼容别名导出）。
+
+- **Desktop 身份**：`appId=339757`、`appName=aweme_im_desktop`、`version=1.2.1`、
+  `buildNumber=eb11b84dd0eb26ae22321b53426d3f976b920862`、`appKey=e0f82475ab9dbf5717d18b4a9c0d7fd0`、`fpId=89`、
+  `biz=douyin_im_pc`、`access=cpp_sdk`、`inboxType=1`、`service=1`、`method=1`；`access_key=md5(fpid+appKey+device_id+salt)`。
+- **Frontier WS**：`wss://frontier100-normal.zijieapi.com/ws/v2`，子协议 `pbbp2`，Header 带 `Referer`、
+  `Origin: https://imdesktop.douyin.com`、`x-support-qos2: 1`、`x-support-ack: 1`、`Cookie`、`User-Agent`。
+- **帧**：`im_proto.Frame`（`seqid/logid` uint64 保留字符串、`service/method/headers/payload_encoding/payload_type/payload/
+  log_id_new/server_timing/msg_id/frame_type`）；`payload_encoding="__lz4"` 时按 LZ4 block 解压。
+- **QoS**：`need_ack=1 && is_ack!=1` 回 ACK 帧（`is_ack=1, ack_id=log_id_new, ack_code=0`）；15s 文本心跳 `hi`。
+- **游标控制帧**：`frame_type=16` 请求游标 → 回 `frame_type=32`（`cursor_file_name`，空游标回 `FILE_NOT_EXIST`）；
+  `frame_type=32` 整批校验后合并持久化；`x-msg-qos=2` 帧按 `x-msg-cursor_name/x-msg-cursor_value` 做 QoS2 去重，
+  成功交给上层后才 commit。
+- **push 解析**：`body` 500（`NewMessageNotify.message` + `ref_msg_info`）/503（`StrangerHasNewMessageNotify`）/
+  504（`NewP2PMessageNotify` 扁平消息）；`MessageBody` 字段含 `property_list`(map<string,PropertyItemList>)、
+  `reference_info`、`user_profile`、`index_in_conversation_v2`、`index_in_conversation_v1` 等。
+- **HTTP protobuf**（`https://imapi3-normal.zijieapi.com`，`desktopImQuery + iid` query，`x-ss-stub=md5(body)`）：
+  `cmd=203 /v2/message/get_by_user_init`（会话 + 最近消息）、`cmd=301 /v1/message/get_by_conversation`
+  （单会话历史，`direction=1 older`、`anchor_index`、`limit 1..50`，默认过滤 anchor 自身）、
+  `cmd=2006 /v1/conversation/list`（群聊元数据）。
+- **登录态**：复用 `DouyinAuth` 的 `sessionid`/`cookie_str` 与 `device_id`（`session.json`/`device.json`）；
+  `start_blocking()` 为阻塞循环（`websocket-client.run_forever`），断线指数退避 1s→30s。
 
 ### 1.2 消息类型映射（`dyf_gateway/douyin/converter.py`）
 
@@ -104,16 +119,19 @@ astrbot_plugin_douyin_dm_mover/
 │       ├── detector.py          #   AuthFailureDetector（关闭码/关键字/静默看门狗）
 │       ├── video.py             #   aweme/detail 富化与视频信息规范化
 │       ├── user.py / follow.py / group.py   # 资料、好友、群列表
+│       ├── frontier.py          #   ★ Desktop Frontier 协议：身份/URL/游标/帧处理/FrontierReceiver/状态视图（移植 zhin-im，MIT）
+│       ├── frontier_sync.py     #   ★ FrontierInboxSync：checkpoint 持久化、首次 seed（203）、重连补拉（301，历史批不转发）
+│       ├── im_http.py           #   ImHttpClient：Desktop Cookie HTTP protobuf（cmd=203/301/2006）
 │       ├── login/               #   登录实现：flow/session/mfa/waiter/loader/www_login/alemonjs_py*
-│       └── vendored/            #   ★ DouYin_Spider 适配子集（唯一协议耦合点）
+│       └── vendored/            #   兼容子集：proto.py（最小 protobuf + LZ4 + Frame/ACK/Request/Response）、receiver.py（别名导出）
 ├── web/                         # 前端源码（Vue 3 + Vite + Vue Flow + GridStack）
 ├── views/status/                # 前端构建产物（index.html + assets/）
 └── tests/                       # pytest：helpers 桩 + conftest + 用例
 ```
 
 **边界原则**：`dyf_core/` 只依赖 `dyf_gateway/base.py` 接口与 `dyf_core/model.py`；`dyf_gateway/` 只产出模型与事件，
-不回依赖 `ForwardManager`；`vendored/` 是唯一耦合 DouYin_Spider 的目录。协议更新只替换 `vendored/`（+ 必要时
-`converter.py`），`dyf_core/` 与 QQ 发送逻辑零改动。
+不回依赖 `ForwardManager`；`frontier.py` / `im_http.py` / `frontier_sync.py` + `vendored/proto.py` 是协议耦合层。
+协议更新只替换该层（+ 必要时 `converter.py`），`dyf_core/` 与 QQ 发送逻辑零改动。
 
 > **已废弃（历史）**：旧设计的 `core/`、`gateway/`、`config.py` 目录/文件已分别演进为 `dyf_core/`、`dyf_gateway/`、
 > `dyf_config.py`；`core/listener.py` 保留为 `dyf_core/listener.py`。旧文档中的 `formatter.*`、`dedup.key`、
@@ -194,8 +212,8 @@ class MessageGateway(ABC):
 
 **可选能力**（`DouyinGateway` 与 `SubprocessGateway` 均实现，调用方按需使用）：
 `login(timeout)`、`logout()`、`import_login(cookie_str, ticket)`、`trigger_mfa_send()`、`submit_mfa_code(code)`、
-`login_in_progress()`、`last_qr_content()`、`set_self_uid(uid)`、`fetch_groups()`、`enrich_video(msg)`，
-以及 `self_uid` 属性（供 `/dyf status` 与配置台读取）。
+`login_in_progress()`、`last_qr_content()`、`set_self_uid(uid)`、`fetch_groups()`、`enrich_video(msg)`、
+`receiver_status`（接收器 + 补拉快照）、`trigger_recovery()`（手动补拉），以及 `self_uid` 属性（供 `/dyf status` 与配置台读取）。
 
 ### 4.1 两种运行模式（同一接口，可配置切换）
 
@@ -205,6 +223,30 @@ class MessageGateway(ABC):
 | `subprocess` | `asyncio.create_subprocess_exec` 拉起 `worker`，逐行 JSON（`{"kind":..., "data":...}`）；父进程用 `StreamReader` 解析；worker 崩溃→退避重启；登录/登出/MFA/self_uid 等经父进程桥接下发 | 进程级硬隔离，崩溃/内存泄漏不拖垮 AstrBot；更新 `vendored/` 重启 worker 即可 | 强隔离 / 协议高风险期 |
 
 > 因为接收端是**阻塞循环**，不能直接跑在 asyncio 事件循环里，故线程/子进程二选一是必须的。
+
+### 4.2 接收通道（Desktop Frontier）与断线补拉
+
+- **接收器**：`FrontierReceiver`（`frontier.py`）保持旧 `DouyinReceiver` 构造/回调契约
+  （`on_raw_message(dict)` / `on_status(kind, detail)` / `on_frame()` / `auto_reconnect` 可被外部置 False）。
+  单帧解码失败只计数 `decode_errors` 不拖垮连接；`_on_status("close", "status_code=..., msg=...")`
+  经正则解析 close code 交给 `AuthFailureDetector`。
+- **转换层**：`message_raw()`（`frontier.py`）把规范化消息转成 `converter.py` 消费的 raw dict，透传
+  `conversation_type`、`conversation_short_id`、`server_message_id`、消息索引、`ext`、`property_list`、`reference_info`；
+  `peer.py` 的 `resolve_conv` 优先使用透传的 `conversation_type`，`converter.py` 的 content 兼容 dict/JSON 字符串/bytes。
+- **checkpoint 与补拉**：`FrontierInboxSync`（`frontier_sync.py`）：
+  - 首次连接（`needs_seed()`，checkpoints 为空）：`cmd=203` 拉最近会话，写每会话最新 index；
+  - 重连成功：`cmd=203` 取最近 `frontier_recover_conversations` 个会话，与 checkpoint 按十进制字符串比较
+    （避免 int64 溢出），有更新/新会话则 `cmd=301` 拉最近 `frontier_recover_messages` 条；
+  - 补拉历史通过 `on_history_batch(raws, thread)` 独立批回调交付，**不进入实时消息队列、不触发路由转发**；
+  - 实时消息到达时 `advance_message(raw)` 推进 checkpoint；网络请求不持锁，锁只在读写 checkpoint/stats 时短暂获取；
+  - checkpoint 持久化 `frontier_checkpoints.json`，游标持久化 `frontier_cursors.json`（`frontier_cursor_persist` 控制）。
+- **状态快照**：`receiver_status_view()` 合并接收器 + 同步快照，`state` 取值
+  `connected` / `connecting` / `disconnected` / `auth_expired` / `idle`；字段含帧/消息/ACK/控制帧/去重/解码错误/重连次数、
+  最近开闭/帧时间戳、`close_code/close_reason`、`cursors{file_name,count,persisted}`、
+  `sync{seeded,last_seed_ts,last_recover_ts,last_sync_ts,last_error,recover_runs,recover_failures,recovered_messages,
+  recovered_threads,recover_batches,last_recovered,in_progress,checkpoints,recover_enabled,recover_conversations,
+  recover_messages,persisted}`。subprocess 模式下 worker 以 `{"kind":"status","data":{"kind":"receiver","data":{...}}}`
+  上报，stdin `recover` 命令触发手动补拉。
 
 ---
 
@@ -241,8 +283,9 @@ class MessageGateway(ABC):
 
 ### 5.3 协议变更风险（局部替换）
 
-- `vendored/` 是唯一耦合 DouYin_Spider 的目录；`converter.py` 做 Douyin `msg_type` → 自有 `MessageType` 的**白名单映射**。
-- `gateway_mode="subprocess"` 提供进程级隔离；更新 `vendored/` 重启 worker 即可。
+- 协议耦合层为 `frontier.py` / `im_http.py` / `frontier_sync.py` + `vendored/proto.py`（Desktop Frontier，移植自 zhin-im，MIT）；
+  `converter.py` 做 Douyin `msg_type` → 自有 `MessageType` 的**白名单映射**，`vendored/receiver.py` 仅为兼容别名导出。
+- `gateway_mode="subprocess"` 提供进程级隔离；更新协议层重启 worker 即可。
 - `login_backend` 可切换登录实现：`alemonjs`（默认，纯 Python 移植）/ `alemonjs_www`（www 扫码产票）/
   `douyin_spider`（旧 vendored 链路），登录故障可局部回退。
 - 依赖策略：**内嵌 `vendored/` 必要子集**，自包含、版本固定；不引整仓 pip 依赖。
@@ -271,6 +314,14 @@ class MessageGateway(ABC):
   "auth_failure_keywords": "session,token,unauthorized,auth,login",
   "alert_target": "",                   // 管理员 QQ 群/私聊 origin；留空仅日志
   "alert_only_once": true,
+
+  // Desktop Frontier 接收与补拉（1.51.0）
+  "frontier_recover_enabled": true,        // 断线重连后自动补拉（关：仅推进 checkpoint）
+  "frontier_recover_conversations": 50,    // 补拉检查的最近会话数（1-50）
+  "frontier_recover_messages": 50,         // 每会话补拉条数（1-50）
+  "frontier_http_timeout": 20,             // IM HTTP 超时秒数（cmd=203/301/2006）
+  "frontier_cursor_persist": true,         // 持久化游标 + checkpoint
+  "frontier_heartbeat_seconds": 15,        // WS 应用层心跳间隔（文本帧 hi）
 
   // 来源与类型开关
   "sources": {
@@ -487,7 +538,8 @@ class DouyinForwardPlugin(Star):
   相对 `data/plugin_data/douyin_dm_mover` 的绝对路径）；若旧版 `data/dyf/{session.json,device.json}` 存在且新目录缺同名文件，
   启动时复制迁移（失败仅告警）。
 - **命令**：`/dyf status | uid <uid> | login | logout | mfa [code] | test [群号]`（见 §14）。
-- **持久化只写数据目录**（session/device/self_uid/friends/profile 缓存、`failed_sends.json`、`logs.jsonl`），不写插件目录。
+- **持久化只写数据目录**（session/device/self_uid/friends/profile 缓存、`failed_sends.json`、`logs.jsonl`、
+  `frontier_cursors.json`、`frontier_checkpoints.json`），不写插件目录。
 - **重载**：`_purge_own_modules` 清理 `dyf_gateway`/`dyf_core`/`dyf_config` 与插件主模块缓存；Web `reload` 走
   `star_manager.reload("astrbot_plugin_douyin_dm_mover")`（30s 超时）。
 
@@ -599,7 +651,7 @@ class DouyinForwardPlugin(Star):
 
 | 领域 | 路由（`douyin_dm_mover/` 前缀） | 说明 |
 |---|---|---|
-| Core（`core.py`） | `register()` + `status`(GET)、`senders`(GET)、`records`(GET)、`records/clear`(POST)、`qrcode`(GET)、`qrcode/refresh`(POST)、`logs`(GET)、`logs/clear`(POST)、`reload`(POST) | 路由注册、运行状态、二维码、搬运记录、日志、重载 |
+| Core（`core.py`） | `register()` + `status`(GET)、`receiver`(GET)、`recovery`(POST)、`senders`(GET)、`records`(GET)、`records/clear`(POST)、`qrcode`(GET)、`qrcode/refresh`(POST)、`logs`(GET)、`logs/clear`(POST)、`reload`(POST) | 路由注册、运行状态（含 `receiver`/`receiver_protocol`/`receiver_state`/`receiver_connected`/`recovery`）、接收器状态快照、手动补拉、二维码、搬运记录、日志、重载 |
 | Config（`config.py`） | `config/get`(GET)、`config/set`(POST) | 读取配置+schema、保存配置（路由 diff 日志、热更新、迁移） |
 | Templates（`templates.py`） | `templates/get`(GET)、`templates/set`(POST)、`render`(POST)、`messages/draft`(GET/POST)、`messages/publish`(POST) | 模板读写校验、同源渲染预览、草稿与发布 |
 | Account（`account.py`） | `login`(POST)、`logout`(POST)、`mfa`(POST)、`profile`(GET)、`friends`(GET)、`follow`(POST)、`import_cookies`(POST)、`source_groups`(GET) | 登录生命周期、MFA、账户资料、好友列表/回关、导入 www Cookie、抖音源群列表 |
@@ -613,6 +665,21 @@ class DouyinForwardPlugin(Star):
 - **`AlertService`**（`alert.py`）：`alert_target` 推送登录事件/二维码/MFA、登录态失效（`alert_only_once`）与全失败告警。
 - **Web 构建产物**：`web/`（Vue 3 + Vite + Vue Flow + GridStack）`npm run build` 输出到 `views/status/`
   （`index.html`、`assets/`、`cards-test-components.html`）。
+
+### 14.4 前端控制台（1.51.0 重写）
+
+- **设计令牌**：`style.css` 定义浅/深色两套 CSS 变量（`--bg/--card/--text/--muted/--border/--ok/--bad/--warn/--accent/--accent-2/--side`），
+  主题由 `html[data-theme]` 切换并持久化 `localStorage.dyf_theme`（`index.html` 首屏脚本避免闪烁）。
+- **外壳**：`.shell-side` 深色侧栏（分组导航 `NAV_GROUPS`：工作台 / 配置 / 数据，底部接收状态 + 账号卡）+ 顶栏
+  （面包屑、登录态芯片、接收态芯片、自动刷新开关与间隔、刷新、主题切换）。窄屏（≤768px）切换为底部导航 `MobileNav`
+  + 「更多」抽屉（`sheet-*`）；≤900px 栅格收为单列。全局样式不再使用无作用域的 `aside` 选择器（避免影响模板卡 `<aside class="col">`）。
+- **页面**：`OverviewTab`（Hero + 指标卡 + 搬运链路 + 最近动态）、`ReceiverTab`（连接状态、指标、连接与游标、断线补拉、
+  接收配置、接收链路日志、立即补拉）、`RoutesTab`（统计条 + `TopologyFlow`）、`MonitorTab`（记录/发信者切换、搜索、仅失败）、
+  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（保留 A/B/C/D 积木编辑）、
+  `PolicyTab`、`SettingsTab`（外观与高级 + 分组配置）；配置表单由 `ConfigTab` + `ConfigField` 按 schema 类型渲染
+  （select/bool 开关/int/UMO/JSON/名单 chips）。
+- **状态与动作**：`composables/store.js`（全局单例 store、主题、图标、导航、接收器状态映射 `RECEIVER_STATES`）、
+  `actions.js`（`refreshStatus` 同步 `receiver`/`recovery`、`triggerRecovery`、`saveConfig` 返回结果）、`bootstrap.js`。
 
 ---
 
@@ -640,7 +707,9 @@ CI 环境导入。`pytest.ini` 配置 `pythonpath=.`、`testpaths=tests`。
 - `MessageBuilder` 积木渲染/校验/`build_chain`/`build_template_chains`；
 - `ForwardManager.handle` 编排：准入丢弃原因、去重/限流/无路由、多目标、连接级模板卡、媒体分批、全失败才告警；
 - `CacheManager` 原子写盘/损坏容错/attempts 持久化、`RetryManager` 按 payload 配方重试与超限丢弃；
-- `DashboardApi` 路由注册与配置/模板接口（基于 `FakeContext.register_web_api`）。
+- Frontier 协议（`tests/test_frontier.py`）：Frame/LZ4/ACK 编解码、游标控制帧与 QoS2 去重、`cmd=203/301/2006`
+  HTTP 请求/响应编解码、`push_from_response` 500/503/504、`message_raw` 元数据透传、`FrontierInboxSync` seed/补拉/十进制比较；
+- `DashboardApi` 路由注册（30 个唯一路由）与配置/模板/接收器接口（基于 `FakeContext.register_web_api`）。
 
 ### 15.3 CI（`.github/workflows/ci.yml`）
 1. 安装 Python 与依赖（含 pytest、ruff）；
