@@ -594,7 +594,16 @@ cd ui && npm ci && npm run build
 python ui/mock/server.py          # 打开 http://127.0.0.1:8765/
 ```
 
-`ui/mock/server.py` 提供打包好的页面、页面桥替身（与 AstrBot 页面桥同名的 `apiGet` / `apiPost`）和假数据接口（字段与本文档一致，全在内存里，不会发真实消息）。地址后加 `#dark`、`#editor`、`#login`、`#settings` 可直接看深色主题、规则弹窗、登录弹窗、展开的设置。
+`ui/mock/server.py` 提供打包好的页面、页面桥替身（与 AstrBot 页面桥同名的 `apiGet` / `apiPost`）和假数据接口（字段与本文档一致，全在内存里，不会发真实消息）；模板校验 / 预览直接调用 `douyin_mover.core.templates`，与真实后端同一套逻辑。
+
+地址后可加预览专用的锚点（多个用逗号隔开，如 `#dark,drawer`）：
+
+| 锚点 | 效果 |
+|---|---|
+| `#dark` | 深色主题（仅本地预览生效） |
+| `#drawer` | 打开「账号与连接」抽屉 |
+| `#login` | 打开扫码登录弹窗 |
+| `#rules` / `#templates` / `#records` / `#logs` / `#settings` / `#advanced` | 直接打开对应页面（`#logs` 为记录页的运行日志标签，`#advanced` 为展开「高级与诊断」的设置页） |
 
 加 `--empty` 参数启动的是**空数据**预览（刚装好插件、还没登录抖音、没有规则、没有动态和日志），界面里看到的就是真实文案和空状态：
 
