@@ -273,6 +273,12 @@ python ui/mock/server.py          # 打开 http://127.0.0.1:8765/
 
 `ui/mock/server.py` 提供打包好的页面、页面桥替身（与 AstrBot 页面桥同名的 `apiGet` / `apiPost`）和假数据接口（字段与本文档一致，全在内存里，不会发真实消息）。地址后加 `#dark`、`#editor`、`#login`、`#settings` 可直接看深色主题、规则弹窗、登录弹窗、展开的设置。
 
+加 `--empty` 参数启动的是**空数据**预览（刚装好插件、还没登录抖音、没有规则、没有动态和日志），界面里看到的就是真实文案和空状态：
+
+```bash
+python ui/mock/server.py --port 8766 --empty
+```
+
 ---
 
 ## 9. 聊天命令（与界面并列的应急入口）

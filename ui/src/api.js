@@ -33,6 +33,12 @@ export function isPreview() {
   return !!(window.AstrBotPluginView && window.AstrBotPluginView.__preview)
 }
 
+// 预览数据：'fake' = 假数据，'empty' = 空数据（刚装好、还没登录的样子）
+export function previewMode() {
+  const b = window.AstrBotPluginView
+  return (b && b.__previewMode) || 'fake'
+}
+
 export function togglePreviewTheme() {
   const b = window.AstrBotPluginView
   if (b && typeof b.toggleTheme === 'function') return b.toggleTheme()

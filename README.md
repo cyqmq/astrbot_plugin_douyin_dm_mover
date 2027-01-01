@@ -173,12 +173,15 @@ https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover
 
 接口契约见 [`docs/API-v2.md`](docs/API-v2.md)；聊天命令 `/dyf status|login|code|logout|reconnect|recover|test` 与界面并列可用。
 
-本地预览（不启动 AstrBot，假数据，不会真的发消息）：
+本地预览（不启动 AstrBot，不会真的发消息）：
 
 ```bash
 cd ui && npm ci && npm run build
-python ui/mock/server.py          # 打开 http://127.0.0.1:8765/
+python ui/mock/server.py                  # 假数据预览：http://127.0.0.1:8765/
+python ui/mock/server.py --port 8766 --empty   # 空数据预览（刚装好、还没登录的样子）
 ```
+
+页面顶部会标出「本地预览 · 假数据 / 空数据」，和真实界面区分开。
 
 ## 开发与测试
 

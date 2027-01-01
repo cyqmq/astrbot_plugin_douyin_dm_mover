@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATIC = ROOT / "views" / "status"
 
 BRIDGE_JS = r"""(function () {
-  const preview = { __preview: true };
+  const preview = { __preview: true, __previewMode: '__PREVIEW_MODE__' };
   async function call(method, endpoint, params, body) {
     const ep = String(endpoint || '').replace(/^\/+/, '');
     if (!ep || ep.includes('?') || ep.includes('#')) throw new Error('接口路径不对');
@@ -118,11 +118,61 @@ def _qr_png_base64() -> str:
     return base64.b64encode(png).decode("ascii")
 
 
+def empty_state() -> dict:
+    """空数据：刚装好插件、还没登录抖音、没有规则的样子（界面上全是真实文案和空状态）。"""
+    return {
+        "platforms": [
+            {"id": "aiocqhttp", "name": "NapCat", "type": "aiocqhttp"},
+            {"id": "qq_official", "name": "QQ 官方机器人", "type": "qq_official"},
+        ],
+        "account": {
+            "state": "stopped",
+            "nickname": "",
+            "last_error": "",
+            "mfa_waiting": False,
+            "mfa_mobile": "",
+            "online_at": 0.0,
+        },
+        "receiver": {
+            "connected_at": 0.0,
+            "last_message_at": 0.0,
+            "messages": 0,
+            "duplicates": 0,
+            "errors": 0,
+            "reconnects": 0,
+        },
+        "counters": {"received": 0, "forwarded": 0, "failed": 0, "recovered": 0},
+        "queue": {"pending": 0, "failed": 0},
+        "rules": [],
+        "settings": {
+            "rate_limit_per_target_per_min": 10,
+            "rate_limit_global_per_min": 30,
+            "dedupe_window_seconds": 86400,
+            "retry_max_attempts": 3,
+            "retry_backoff_seconds": [5, 30, 120],
+            "recovery_enabled": True,
+            "recovery_conversations": 50,
+            "recovery_messages": 50,
+            "max_message_length": 1000,
+            "max_media_per_batch": 9,
+            "log_level": "INFO",
+            "alert_target": "",
+        },
+        "friends": [],
+        "groups": [],
+        "events": [],
+        "logs": [],
+        "qr": None,
+        "qr_made_at": 0.0,
+    }
+
+
 def initial_state() -> dict:
     now = _now()
     return {
         "platforms": [
             {"id": "aiocqhttp", "name": "NapCat", "type": "aiocqhttp"},
+            {"id": "qq_official", "name": "QQ 官方机器人", "type": "qq_official"},
         ],
         "account": {
             "state": "online",
@@ -285,9 +335,10 @@ def initial_state() -> dict:
 # 假接口
 # ----------------------------------------------------------------------
 class MockState:
-    def __init__(self) -> None:
+    def __init__(self, empty: bool = False) -> None:
         self.lock = threading.Lock()
-        self.state = initial_state()
+        self.empty = bool(empty)
+        self.state = empty_state() if empty else initial_state()
         self.qr_png = _qr_png_base64()
 
     # ---- 状态 ----
@@ -339,6 +390,7 @@ class MockState:
         acct = self.state["account"]
         if acct["state"] == "logging_in" and acct["online_at"] and _now() >= acct["online_at"]:
             acct["state"] = "online"
+            acct["nickname"] = acct["nickname"] or "搬运小号"
             acct["last_error"] = ""
             acct["mfa_waiting"] = False
             self.state["qr"] = None
@@ -359,9 +411,8 @@ class MockState:
     def qrcode(self) -> dict:
         with self.lock:
             s = self.state
-            if s["account"]["state"] == "online":
+            if s["account"]["state"] != "logging_in":
                 s["account"]["state"] = "logging_in"
-                s["account"]["nickname"] = s["account"]["nickname"] or "搬运小号"
                 s["account"]["online_at"] = _now() + 4
                 s["qr_made_at"] = _now()
             s["qr"] = {
@@ -561,10 +612,14 @@ class MockState:
         return {"ok": True, "detail": f"测试消息已发到 {name} {kind} {tid}，请到那边看看收到没有。"}
 
     def friends(self) -> dict:
+        if self.empty and self.state["account"]["state"] != "online":
+            return {"ok": False, "friends": [], "detail": "还没有登录抖音，登录后才能读取好友"}
         with self.lock:
             return {"ok": True, "friends": copy.deepcopy(self.state["friends"])}
 
     def groups(self) -> dict:
+        if self.empty and self.state["account"]["state"] != "online":
+            return {"ok": False, "groups": [], "detail": "还没有登录抖音，登录后才能读取群聊"}
         with self.lock:
             return {"ok": True, "groups": copy.deepcopy(self.state["groups"])}
 
@@ -586,6 +641,7 @@ class MockState:
 class Handler(BaseHTTPRequestHandler):
     static_dir = DEFAULT_STATIC
     mock = MockState()
+    preview_mode = "fake"
 
     def log_message(self, fmt: str, *args) -> None:  # 安静一点
         pass
@@ -605,7 +661,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/api/plugin/page/bridge-sdk.js":
-            self._send(200, BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            js = BRIDGE_JS.replace("__PREVIEW_MODE__", self.preview_mode)
+            self._send(200, js.encode("utf-8"), "application/javascript; charset=utf-8")
             return
         if path.startswith("/api/mock/"):
             self._mock("GET", path[len("/api/mock/"):], parse_qs(parsed.query), {})
@@ -697,10 +754,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--dir", default=str(DEFAULT_STATIC), help="打包产物目录，默认 views/status")
+    parser.add_argument("--empty", action="store_true", help="空数据预览：刚装好、还没登录抖音的样子")
     args = parser.parse_args()
     Handler.static_dir = Path(args.dir)
+    Handler.mock = MockState(empty=args.empty)
+    Handler.preview_mode = "empty" if args.empty else "fake"
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"本地预览： http://{args.host}:{args.port}/  （Ctrl+C 退出；假数据，不会发真实消息）")
+    label = "空数据" if args.empty else "假数据"
+    print(f"本地预览（{label}）： http://{args.host}:{args.port}/  （Ctrl+C 退出）")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

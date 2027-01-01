@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { apiGet, apiPost, isPreview, togglePreviewTheme } from './api.js'
+import { apiGet, apiPost, isPreview, previewMode, togglePreviewTheme } from './api.js'
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -25,19 +25,20 @@ const ACTIVITY_FILTERS = [
 ]
 
 const SETTING_FIELDS = [
-  { key: 'rate_limit_per_target_per_min', label: '每个 QQ 群 / 私聊每分钟最多发几条', hint: '填 0 表示不限制；0–600', type: 'number' },
-  { key: 'rate_limit_global_per_min', label: '所有目标合计每分钟最多发几条', hint: '填 0 表示不限制；0–6000', type: 'number' },
-  { key: 'dedupe_window_seconds', label: '多久之内重复收到的消息只发一次（秒）', hint: '填 0 表示关闭去重；默认一天', type: 'number' },
-  { key: 'retry_max_attempts', label: '发送失败最多试几次', hint: '1–10 次；次数用完还没发出去，会在「最近动态」里标红并通知你', type: 'number' },
+  { key: 'rate_limit_per_target_per_min', label: '每个 QQ 群 / 私聊每分钟最多发几条', hint: '填 0 表示不限制', type: 'number' },
+  { key: 'rate_limit_global_per_min', label: '所有目标合计每分钟最多发几条', hint: '填 0 表示不限制', type: 'number' },
+  { key: 'dedupe_window_seconds', label: '多久之内重复收到的消息只发一次（秒）', hint: '默认一天；填 0 关闭去重', type: 'number' },
+  { key: 'retry_max_attempts', label: '发送失败最多试几次', hint: '默认 3 次；用完仍失败会在「最近动态」里显示', type: 'number' },
   { key: 'retry_backoff_seconds', label: '每次重试前等多久（秒）', hint: '用逗号隔开，例如 5, 30, 120', type: 'list' },
-  { key: 'recovery_enabled', label: '断线重连后自动补拉漏掉的消息', hint: '补拉的消息只记录、不转发', type: 'switch' },
-  { key: 'recovery_conversations', label: '补拉时检查多少个会话', hint: '1–500，默认 50', type: 'number' },
-  { key: 'recovery_messages', label: '每个会话最多补拉多少条', hint: '1–500，默认 50', type: 'number' },
-  { key: 'max_message_length', label: '单条消息最长字数', hint: '1–10000；太长的会自动截断并加省略号', type: 'number' },
-  { key: 'max_media_per_batch', label: '每条 QQ 消息最多带几个图片 / 视频', hint: '1–30；QQ 官方机器人固定为 1 个', type: 'number' },
-  { key: 'log_level', label: '运行日志详细程度', hint: '平时用「正常」就好', type: 'select', options: [['DEBUG', '详细（排查问题用）'], ['INFO', '正常'], ['WARNING', '只看警告'], ['ERROR', '只看错误']] },
-  { key: 'alert_target', label: '出问题时通知到哪个 QQ 会话', hint: '例如 aiocqhttp:GroupMessage:123456；留空不通知', type: 'text' },
+  { key: 'recovery_enabled', label: '断线重连后自动补拉漏掉的消息', hint: '只记录、不转发', type: 'switch' },
+  { key: 'recovery_conversations', label: '补拉时检查多少个会话', hint: '默认 50', type: 'number' },
+  { key: 'recovery_messages', label: '每个会话最多补拉多少条', hint: '默认 50', type: 'number' },
+  { key: 'max_message_length', label: '单条消息最长字数', hint: '默认 1000；太长的会自动截断', type: 'number' },
+  { key: 'max_media_per_batch', label: '每条 QQ 消息最多带几个图片 / 视频', hint: 'QQ 官方机器人固定为 1 个', type: 'number' },
+  { key: 'log_level', label: '运行日志详细程度', hint: '平时用「正常」即可', type: 'select', options: [['DEBUG', '详细（排查问题用）'], ['INFO', '正常'], ['WARNING', '只看警告'], ['ERROR', '只看错误']] },
 ]
+
+const ALERT_CUSTOM = '__custom__'
 
 const LEVEL_TEXT = { DEBUG: '详细', INFO: '正常', WARNING: '警告', ERROR: '错误', CRITICAL: '严重' }
 
@@ -54,6 +55,7 @@ const friends = ref([])
 const groups = ref([])
 
 const preview = isPreview()
+const previewKind = preview ? previewMode() : ''
 const busy = reactive({ refresh: false, reconnect: false, logout: false, code: false, test: false, recover: false, rule: false, settings: false })
 const toast = reactive({ on: false, text: '', tone: 'ok' })
 let toastTimer = null
@@ -67,6 +69,8 @@ const logFilter = reactive({ level: 'ALL', q: '' })
 const settingsForm = reactive({})
 const settingsIssues = ref([])
 const settingsOpen = ref(false)
+const alertChoice = ref('')
+const alertCustom = ref('')
 
 const login = reactive({ open: false, qr: null, detail: '', failed: false, timer: null })
 const editor = reactive({ open: false, index: -1, form: blankRule(), issues: [], listHint: '', saving: false })
@@ -118,6 +122,43 @@ function platformLabel(adapterId) {
   return PLATFORM_TEXT[adapterId] || (p && p.name) || adapterId || 'QQ'
 }
 
+// QQ 官方机器人只能发到群聊（不能私聊）
+function isOfficial(adapterId) {
+  const p = platforms.value.find((x) => x.id === adapterId)
+  const kind = String((p && p.type) || adapterId || '').toLowerCase()
+  return kind.startsWith('qq_official')
+}
+
+function umoToTarget(umo) {
+  const parts = String(umo || '').split(':')
+  if (parts.length !== 3 || !parts[0] || !parts[2]) return null
+  const mtype = parts[1].toLowerCase()
+  const kind = mtype.startsWith('group') ? 'group' : mtype.startsWith('friend') ? 'private' : ''
+  if (!kind) return null
+  return { adapter_id: parts[0], kind, target_id: parts[2] }
+}
+
+// 告警通知会话的下拉选项：不通知 + 规则里用到的 QQ 目标 + 手动填写
+const alertOptions = computed(() => {
+  const out = [{ value: '', label: '不通知' }]
+  const seen = new Set([''])
+  for (const r of rules.value) {
+    for (const t of r.targets || []) {
+      const value = `${t.adapter_id}:${t.kind === 'group' ? 'GroupMessage' : 'FriendMessage'}:${t.target_id}`
+      if (seen.has(value)) continue
+      seen.add(value)
+      out.push({ value, label: targetText(t) })
+    }
+  }
+  const current = String(settings.value.alert_target || '')
+  if (current && !seen.has(current)) {
+    const t = umoToTarget(current)
+    out.push({ value: current, label: t ? targetText(t) : '当前设置的会话' })
+  }
+  out.push({ value: ALERT_CUSTOM, label: '其他会话（手动填写）' })
+  return out
+})
+
 // 「aiocqhttp:GroupMessage:123」→「NapCat（QQ）群 123」
 function targetText(t) {
   const label = platformLabel(t.adapter_id)
@@ -161,6 +202,9 @@ const hero = computed(() => {
     stopped: { tone: 'warn', title: '还没有开始' },
   }
   let h = map[s] || map.stopped
+  if (s === 'online' && !rules.value.length) {
+    h = { tone: 'info', title: '已登录，还没有搬运规则' }
+  }
   if (s === 'online' && queue.value.failed > 0) {
     h = { tone: 'warn', title: `有 ${queue.value.failed} 条消息没发出去` }
   }
@@ -183,10 +227,20 @@ async function loadPlatforms() {
   if (res.ok) {
     platforms.value = res.platforms || []
     if (!testForm.adapter_id && platforms.value.length) testForm.adapter_id = platforms.value[0].id
+    if (isOfficial(testForm.adapter_id)) testForm.kind = 'group'
     for (const t of editor.form.targets) {
       if (!t.adapter_id && platforms.value.length) t.adapter_id = platforms.value[0].id
+      if (isOfficial(t.adapter_id)) t.kind = 'group'
     }
   }
+}
+
+function onTestPlatformChange() {
+  if (isOfficial(testForm.adapter_id)) testForm.kind = 'group'
+}
+
+function onTargetPlatformChange(t) {
+  if (isOfficial(t.adapter_id)) t.kind = 'group'
 }
 
 async function loadRules() {
@@ -194,11 +248,24 @@ async function loadRules() {
   if (res.ok) rules.value = res.rules || []
 }
 
+function syncAlertForm(value) {
+  const v = String(value || '')
+  const known = alertOptions.value.some((o) => o.value === v && o.value !== ALERT_CUSTOM)
+  if (v && !known) {
+    alertChoice.value = ALERT_CUSTOM
+    alertCustom.value = v
+  } else {
+    alertChoice.value = v
+    alertCustom.value = ''
+  }
+}
+
 async function loadSettings() {
   const res = await apiGet('settings')
   if (res.ok) {
     settings.value = res.settings || {}
     Object.assign(settingsForm, settingsToForm(settings.value))
+    syncAlertForm(settings.value.alert_target)
   }
 }
 
@@ -259,12 +326,20 @@ async function loadPickers() {
   const [f, g] = await Promise.all([apiGet('friends'), apiGet('groups')])
   friends.value = (f.ok && f.friends) || []
   groups.value = (g.ok && g.groups) || []
-  const hints = []
-  if (f.detail) hints.push(f.detail)
-  if (!f.ok && !f.detail) hints.push('好友列表读取失败')
-  if (g.detail) hints.push(g.detail)
-  if (!g.ok && !g.detail) hints.push('群聊列表读取失败')
-  pickerHint.value = hints.length ? `${hints.join('；')}。可以先选「所有私信和群消息」。` : ''
+  const suffix = '可以先选「所有私信和群消息」。'
+  if (!f.ok && !g.ok) {
+    const fLogin = String(f.detail || '').includes('还没有登录')
+    const gLogin = String(g.detail || '').includes('还没有登录')
+    if (fLogin && gLogin) pickerHint.value = `还没有登录抖音，登录后才能读取好友和群聊。${suffix}`
+    else pickerHint.value = `${f.detail || '好友列表读取失败'}；${g.detail || '群聊列表读取失败'}。${suffix}`
+  } else {
+    const hints = []
+    if (f.detail) hints.push(f.detail)
+    if (!f.ok && !f.detail) hints.push('好友列表读取失败')
+    if (g.detail) hints.push(g.detail)
+    if (!g.ok && !g.detail) hints.push('群聊列表读取失败')
+    pickerHint.value = hints.length ? `${hints.join('；')}。${suffix}` : ''
+  }
   pickersLoaded = true
 }
 
@@ -454,6 +529,7 @@ function openEditor(index = -1) {
   if (!editor.form.match.types) editor.form.match.types = []
   for (const t of editor.form.targets) {
     if (!t.adapter_id && platforms.value.length) t.adapter_id = platforms.value[0].id
+    if (isOfficial(t.adapter_id)) t.kind = 'group'
   }
   editor.open = true
   ensurePickers()
@@ -540,10 +616,16 @@ function settingsToForm(s) {
 async function saveSettings() {
   const patch = {}
   const issues = []
+  if (alertChoice.value === ALERT_CUSTOM) {
+    const custom = String(alertCustom.value || '').trim()
+    if (!custom) issues.push('告警通知会话：请填写会话，或选择「不通知」')
+    else patch.alert_target = custom
+  } else {
+    patch.alert_target = alertChoice.value
+  }
   for (const f of SETTING_FIELDS) {
     const raw = settingsForm[f.key]
     if (f.type === 'switch') { patch[f.key] = !!raw; continue }
-    if (f.type === 'text') { patch[f.key] = String(raw ?? '').trim(); continue }
     if (f.type === 'select') { patch[f.key] = String(raw); continue }
     if (f.type === 'list') {
       const parts = String(raw ?? '').split(/[,，\s]+/).filter(Boolean)
@@ -611,6 +693,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="page">
     <div v-if="toast.on" class="toast" :class="toast.tone">{{ toast.text }}</div>
+    <div v-if="preview" class="preview-bar">本地预览 · {{ previewKind === 'empty' ? '空数据' : '假数据' }}</div>
 
     <!-- 现在怎么样 -->
     <header class="hero" :class="'tone-' + hero.tone">
@@ -630,7 +713,7 @@ onBeforeUnmount(() => {
         <button class="btn" :disabled="busy.refresh" @click="refreshAll">{{ busy.refresh ? '正在刷新…' : '刷新' }}</button>
         <button v-if="acct.state === 'needs_login' || acct.state === 'stopped' || !status" class="btn primary" @click="openLogin">扫码登录</button>
         <button v-else class="btn" :disabled="busy.reconnect" @click="reconnect">{{ busy.reconnect ? '正在连接…' : '重新连接' }}</button>
-        <button class="btn" :disabled="busy.logout" @click="logout">退出登录</button>
+        <button v-if="acct.state === 'online' || acct.state === 'logging_in' || acct.state === 'reconnecting'" class="btn" :disabled="busy.logout" @click="logout">退出登录</button>
       </div>
       <form v-if="acct.mfa_waiting" class="mfa" @submit.prevent="submitCode">
         <label>手机收到的验证码（{{ acct.mfa_mobile || '请查看手机' }}）</label>
@@ -651,14 +734,14 @@ onBeforeUnmount(() => {
     <section class="actions">
       <div class="card">
         <h2>发一条测试消息</h2>
-        <p class="hint">往你的 QQ 群或私聊发一条测试文字，确认能收到。</p>
+        <p class="hint">往 QQ 群或私聊发一条测试文字，确认能收到。</p>
         <div class="row test-form">
-          <select v-model="testForm.adapter_id">
+          <select v-model="testForm.adapter_id" @change="onTestPlatformChange">
             <option v-for="p in platforms" :key="p.id" :value="p.id">{{ platformLabel(p.id) }}</option>
           </select>
           <select v-model="testForm.kind">
             <option value="group">QQ 群</option>
-            <option value="private">私聊</option>
+            <option v-if="!isOfficial(testForm.adapter_id)" value="private">私聊</option>
           </select>
           <input v-model.trim="testForm.target_id" :placeholder="testForm.kind === 'group' ? '群号' : 'QQ 号'" />
           <button class="btn primary" :disabled="busy.test" @click="sendTest">{{ busy.test ? '发送中…' : '发送' }}</button>
@@ -684,7 +767,7 @@ onBeforeUnmount(() => {
         <h2>搬运规则</h2>
         <button class="btn primary" @click="openEditor()">新增规则</button>
       </div>
-      <p class="hint">从上到下按顺序匹配，第一条命中的规则决定发到哪；没有规则命中时不转发。</p>
+      <p class="hint">按从上到下的顺序，第一条对上的规则决定发到哪；都没对上就不转发。</p>
       <p v-if="!rules.length" class="empty">还没有规则。点「新增规则」，选一下把哪些私信搬到哪个 QQ 群。</p>
       <ul class="rules">
         <li v-for="(r, i) in rules" :key="r.id" class="rule" :class="{ off: !r.enabled }">
@@ -742,7 +825,7 @@ onBeforeUnmount(() => {
     <details class="card fold" :open="settingsOpen" @toggle="settingsOpen = $event.target.open">
       <summary>
         <h2>更多设置</h2>
-        <span class="hint">限速、重试、补拉、告警等，改完点保存立即生效</span>
+        <span class="hint">限速、重试、补拉、告警</span>
       </summary>
       <form class="settings" @submit.prevent="saveSettings">
         <div v-for="f in SETTING_FIELDS" :key="f.key" class="field" :class="{ inline: f.type === 'switch' }">
@@ -755,6 +838,16 @@ onBeforeUnmount(() => {
             <input v-else-if="f.type === 'list'" :id="'set-' + f.key" v-model.trim="settingsForm[f.key]" placeholder="例如 5, 30, 120" />
             <input v-else :id="'set-' + f.key" v-model="settingsForm[f.key]" :type="f.type === 'number' ? 'number' : 'text'" :min="f.type === 'number' ? 0 : undefined" />
             <p class="hint">{{ f.hint }}</p>
+          </div>
+        </div>
+        <div class="field">
+          <label for="set-alert_target">告警通知会话</label>
+          <div class="field-ctl">
+            <select id="set-alert_target" v-model="alertChoice">
+              <option v-for="o in alertOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <input v-if="alertChoice === ALERT_CUSTOM" v-model.trim="alertCustom" placeholder="例如 aiocqhttp:GroupMessage:123456" />
+            <p class="hint">抖音登录失效或消息发不出去时提醒你一次</p>
           </div>
         </div>
         <div v-if="settingsIssues.length" class="issues">
@@ -770,7 +863,6 @@ onBeforeUnmount(() => {
     <details class="card fold" @toggle="onLogsToggle">
       <summary>
         <h2>运行日志</h2>
-        <span class="hint">出问题时再看，可以整段复制给作者</span>
       </summary>
       <div class="filters">
         <select v-model="logFilter.level" @change="loadLogs">
@@ -794,12 +886,9 @@ onBeforeUnmount(() => {
       </ul>
     </details>
 
-    <footer class="foot">
-      <span>规则和设置保存在 AstrBot 数据目录的 plugin_data/douyin_dm_mover，改完立即生效，不用重载插件。</span>
-      <span v-if="preview">
-        当前是本地预览（假数据，不会真的发消息）
-        <button class="btn small" @click="previewTheme">切换深浅色</button>
-      </span>
+    <footer v-if="preview" class="foot">
+      <span>本地预览 · {{ previewKind === 'empty' ? '空数据' : '假数据' }}（仅用于看界面）</span>
+      <button class="btn small" @click="previewTheme">切换深浅色</button>
     </footer>
 
     <!-- 登录弹窗 -->
@@ -858,16 +947,17 @@ onBeforeUnmount(() => {
         <div class="field">
           <label>发到哪些 QQ 群 / 私聊</label>
           <div v-for="(t, i) in editor.form.targets" :key="i" class="row target-row">
-            <select v-model="t.adapter_id">
+            <select v-model="t.adapter_id" @change="onTargetPlatformChange(t)">
               <option v-for="p in platforms" :key="p.id" :value="p.id">{{ platformLabel(p.id) }}</option>
             </select>
             <select v-model="t.kind">
               <option value="group">QQ 群</option>
-              <option value="private">私聊</option>
+              <option v-if="!isOfficial(t.adapter_id)" value="private">私聊</option>
             </select>
             <input v-model.trim="t.target_id" :placeholder="t.kind === 'group' ? '群号' : 'QQ 号'" />
             <button class="btn small danger" :disabled="editor.form.targets.length <= 1" @click="editor.form.targets.splice(i, 1)">删除</button>
           </div>
+          <p v-if="editor.form.targets.some((t) => isOfficial(t.adapter_id))" class="hint">QQ 官方机器人只能发到群聊。</p>
           <button class="btn small" @click="addTarget">+ 再加一个目标</button>
         </div>
         <div class="checks">
