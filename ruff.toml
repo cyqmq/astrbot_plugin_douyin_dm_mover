@@ -35,6 +35,8 @@ extend-ignore = []
 # 2.0 抖音适配器：网络/后台线程循环必须吞掉异常以维持连接；协议与登录模块为移植代码
 "douyin_mover/douyin/*.py" = ["BLE001", "S110", "S112"]
 "douyin_mover/douyin/alemonjs/*.py" = ["BLE001", "S110", "S112"]
+# 2.0 投递层：发送端抛任何异常都只能算这次失败，不能把投递线程带崩；读平台列表失败返回空
+"douyin_mover/delivery/*.py" = ["BLE001", "S110"]
 # 测试代码：允许 assert / 宽异常捕获等测试惯用写法
 "tests/**/*.py" = ["ALL"]
 

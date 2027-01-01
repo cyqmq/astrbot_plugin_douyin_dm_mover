@@ -20,7 +20,6 @@ from douyin_mover.core.model import (
     SourceRef,
     SourceStatus,
     TargetRef,
-    Template,
     new_id,
 )
 from douyin_mover.delivery.ports import QqSink, SendError
@@ -53,7 +52,7 @@ def test_route_round_trip():
         name="视频卡片 → 福利群",
         match=Match(sources=[SourceRef(kind="private", id="u1")], types=["video_card"]),
         targets=[
-            TargetRef(adapter_id="aiocqhttp", kind="group", target_id="123", templates=["t1", "t2"]),
+            TargetRef(adapter_id="aiocqhttp", kind="group", target_id="123"),
             TargetRef(adapter_id="qq_official", kind="private", target_id="456"),
         ],
     )
@@ -84,36 +83,13 @@ def test_route_from_dict_generates_id_when_missing():
     assert route.id.startswith("route_")
 
 
-def test_template_round_trip():
-    tpl = defaults.default_template()
-    raw = json.dumps(tpl.to_dict(), ensure_ascii=False)
-    back = Template.from_dict(json.loads(raw))
-    assert back == tpl
-
-
-def test_template_from_dict_normalizes_mode():
-    assert Template.from_dict({"id": "t", "name": "n", "mode": "weird"}).mode == "auto"
-    assert Template.from_dict({"id": "t", "name": "n", "mode": "media"}).mode == "media"
-
-
-def test_default_template_structure():
-    tpl = defaults.default_template()
-    assert tpl.id == defaults.DEFAULT_TEMPLATE_ID
-    blocks = tpl.blocks
-    ids = [b["id"] for b in blocks]
-    assert len(ids) == len(set(ids))
-    ys = [b["y"] for b in blocks]
-    assert ys == sorted(ys)
-    # 按钮只能在最后；没有视频积木；按钮不超过 5 个
-    kinds = [b["kind"] for b in blocks]
-    btn_idx = [i for i, k in enumerate(kinds) if k in ("button", "link")]
-    assert btn_idx == list(range(len(blocks) - len(btn_idx), len(blocks)))
-    assert len(btn_idx) <= 5
-    assert not any(k in ("video", "video_url") for k in kinds)
-    # type 与 kind 对应
-    expect = {"text": "text", "image": "image", "link": "button"}
-    for b in blocks:
-        assert b["type"] == expect[b["kind"]]
+def test_route_from_dict_ignores_legacy_template_refs():
+    # 旧数据里目标带 templates 字段：2.0 不再有模板，直接忽略，不报错
+    route = Route.from_dict(
+        {"id": "r1", "name": "旧规则", "targets": [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "1", "templates": ["t1"]}]}
+    )
+    assert route.targets[0] == TargetRef(adapter_id="aiocqhttp", kind="group", target_id="1")
+    assert "templates" not in route.to_dict()["targets"][0]
 
 
 def test_default_settings_are_complete_and_independent():
@@ -131,6 +107,11 @@ def test_rendered_message_serializable():
     assert data["text"] == "hi"
     assert data["media"][0]["url"] == "https://x/1.png"
     json.dumps(data)
+    assert RenderedMessage.from_dict(json.loads(json.dumps(data))) == msg
+    assert RenderedMessage.from_dict(None) == RenderedMessage()
+    assert RenderedMessage.from_dict({"media": [{"type": "image", "url": "u"}, "bad"]}).media == [
+        Media(type="image", url="u")
+    ]
 
 
 def test_new_id_unique_with_prefix():

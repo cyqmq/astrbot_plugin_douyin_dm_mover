@@ -83,8 +83,7 @@
         {
           "adapter_id": "aiocqhttp",
           "kind": "group",
-          "target_id": "987654321",
-          "templates": ["tpl_abc", "tpl_def"]
+          "target_id": "987654321"
         }
       ]
     }
@@ -94,79 +93,31 @@
 
 - `match.sources`：空 = 所有来源；`kind` 为 `private`（好友 uid）或 `group`（抖音群 id）。
 - `match.types`：空 = 所有类型；取值 `text` / `image` / `video_card` / `emoji` / `voice` / `other`。
-- `targets[].templates`：模板 id 有序列表，空 = 用默认模板。
 - `fallback: true` 为兜底规则：仅当没有其他规则命中时使用。
 - 数组顺序即优先级。
 
 ### `PUT rules`
 
-请求体 `{ "rules": [ ... ] }`，整体替换。后端校验（id 唯一、目标合法、模板 id 存在、来源/类型取值合法）；返回 `{ ok, detail, issues: [] }`。
+请求体 `{ "rules": [ ... ] }`，整体替换。后端校验（id 唯一、目标合法、来源/类型取值合法）；返回 `{ ok, detail, issues: [] }`。
 
 ---
 
-## 3. 模板
+## 3. 消息排版
 
-### `GET templates`
+**2.0 暂不提供自定义模板**（积木那套已整体移除；文字、标题、描述、图片、视频、按钮、链接、分割线、间距等排版元素以后重新设计）。
 
-```json
-{
-  "ok": true,
-  "templates": [
-    {
-      "id": "default",
-      "name": "默认模板",
-      "mode": "auto",
-      "blocks": [
-        { "id": "b_head", "type": "text", "kind": "text", "label": "[{source}] {peer_name} · {time}", "x": 0, "y": 0 },
-        { "id": "b_body", "type": "text", "kind": "text", "label": "{text}", "x": 0, "y": 44 },
-        { "id": "b_image", "type": "image", "kind": "image", "label": "", "x": 0, "y": 88 },
-        { "id": "b_link", "type": "button", "kind": "link", "label": "打开链接", "url": "{link}", "style": "primary", "x": 0, "y": 132 }
-      ]
-    }
-  ]
-}
+现在使用内置固定格式，发出去的内容就是下面这样（私聊示例）：
+
+```
+[抖音] 阿明 · 14:32
+标题（视频卡 / 图集才有）
+正文 / 描述
+https://www.douyin.com/video/123     ← 有链接才出现
 ```
 
-- `mode`：`auto` / `markdown` / `media`。
-- 积木 `kind`：`text` `title` `desc` `image` `image_url` `video` `video_url` `gif` `button` `link` `divider` `gap`。
-- 约束：同一 `y` 的连续 `text/desc` 合并为一行（空格分隔）；同一 `y` 的按钮合并为一行（每行最多 5 个）；视频最多 1 个且在第一位或最后一位；按钮最多 5 个且在所有其他积木之后。
+群聊第一行是 `[抖音群] 群名 · 发送者昵称 · 14:32`；名字取不到时显示「未知用户」，不会显示账号编号。图片 / 表情 / 视频单独作为 QQ 图片或视频发送；语音以「语音：地址」文字发送。
 
-### `PUT templates`
-
-请求体 `{ "templates": [ ... ] }`，整体替换。返回 `{ ok, detail, issues: [] }`。
-
-### `POST templates/preview`
-
-用后端真实渲染器渲染，界面只展示结果。
-
-请求体（二选一）：
-
-```json
-{ "template": { "id": "default", "name": "默认模板", "mode": "auto", "blocks": [] }, "sample": true }
-{ "template_id": "default", "sample": true }
-```
-
-返回：
-
-```json
-{
-  "ok": true,
-  "messages": [
-    {
-      "mode": "plain",
-      "text": "[抖音] 阿明 · 14:32\n你好，这个视频链接还在吗？",
-      "media": [{ "type": "image", "url": "https://…", "cover": "" }],
-      "buttons": [{ "label": "打开链接", "url": "https://…", "style": "primary" }]
-    }
-  ],
-  "warnings": ["未知占位符（会原样显示）：{peer_nam}"],
-  "placeholders": [{ "name": "peer_name", "label": "对方昵称（私聊 = 好友；群聊 = 群成员）" }]
-}
-```
-
-- `warnings`：非阻断提示（未知占位符、重复积木编号），不影响保存，界面可在预览旁标黄。
-- `placeholders`：可用变量及中文说明（界面「可用变量」按钮直接渲染）。
-- 占位符单遍替换：消息正文里写的 `{link}` 不会被替换，原样显示。
+因此**没有** `templates`、`templates/preview` 接口，规则里的目标也没有 `templates` 字段。
 
 ---
 
@@ -176,7 +127,7 @@
 
 返回 `{ ok, settings: { ... } }`，键见 `douyin_mover/core/defaults.py` 的 `DEFAULT_SETTINGS`：
 
-`rate_limit_per_target_per_min`、`rate_limit_global_per_min`、`dedupe_window_seconds`、`retry_max_attempts`、`retry_backoff_seconds`、`recovery_enabled`、`recovery_conversations`、`recovery_messages`、`max_message_length`、`max_media_per_batch`、`log_level`、`alert_target`、`default_template_id`。
+`rate_limit_per_target_per_min`、`rate_limit_global_per_min`、`dedupe_window_seconds`、`retry_max_attempts`、`retry_backoff_seconds`、`recovery_enabled`、`recovery_conversations`、`recovery_messages`、`max_message_length`、`max_media_per_batch`、`log_level`、`alert_target`。
 
 ### `PUT settings`
 
@@ -263,13 +214,17 @@
   "report": {
     "migrated": true,
     "routes": 3,
-    "templates": 2,
     "targets": 4,
     "warnings": ["规则「xx」没有有效目标，已跳过"],
-    "dropped": ["keyword_filters：关键词过滤（2.0 不支持）"]
+    "dropped": [
+      "keyword_filters：关键词过滤（2.0 不支持）",
+      "templates：旧模板「图文卡」、2 张模板卡未转换（2.0 暂不提供自定义模板，后续版本再处理）"
+    ]
   }
 }
 ```
+
+旧模板、模板卡 2.0 暂不转换，只在 `dropped` 里列出来；转换层只写出 `rules.json` 和 `settings.json`。
 
 ---
 

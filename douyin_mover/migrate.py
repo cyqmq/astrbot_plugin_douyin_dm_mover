@@ -1,13 +1,13 @@
-"""轻量转换层：旧版（1.x）配置 → 2.0 数据（规则 / 模板 / 部分设置）+ 转换报告。
+"""轻量转换层：旧版（1.x）配置 → 2.0 数据（规则 / 部分设置）+ 转换报告。
 
 原则：
 - 只做「能一一对应」的转换；对应不上的写进报告（丢弃项 / 忽略项），不猜、不静默丢。
-- 幂等：同样输入永远得到同样输出（id 确定、块 id 确定），重复执行不产生重复数据。
+- 幂等：同样输入永远得到同样输出（id 确定），重复执行不产生重复数据。
 - 不覆盖：已有 2.0 数据文件不动，只补缺失的文件；每次真正写入前先把旧数据快照备份。
 - 纯函数 convert_legacy(legacy) 负责转换（好测）；migrate_legacy(data_dir, legacy) 负责落盘。
+- 旧模板 / 模板卡 2.0 暂不转换（自定义模板已整体移除，等界面阶段重新设计），在报告里列为丢弃项。
 
 输出文件（数据目录）：
-  templates.json   {"version": 1, "templates": [...]}
   rules.json       {"version": 1, "routes": [...]}
   settings.json    {"version": 1, "settings": {...}}   只含从旧配置迁移来的键（覆盖默认值）
   migration_report.json   最近一次转换报告（含旧数据指纹）
@@ -27,8 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .core import defaults
-from .core.model import Match, Route, SourceRef, TargetRef, Template, new_id
-from .core.templates import normalize_blocks, validate_template
+from .core.model import Match, Route, SourceRef, TargetRef, new_id
 from .core.validate import LOG_LEVELS
 
 DATA_VERSION = defaults.DATA_VERSION
@@ -47,28 +46,11 @@ _TYPE_ALIASES = {
     "other": "other",
 }
 
-# 旧「占位符积木」type → 2.0 扁平积木
-_TOKEN_BLOCKS: dict[str, dict] = {
-    "source": {"kind": "text", "label": "{source}"},
-    "peer_name": {"kind": "text", "label": "{peer_name}"},
-    "time": {"kind": "text", "label": "{time}"},
-    "title": {"kind": "text", "label": "{title}"},
-    "desc": {"kind": "desc", "label": "{desc}"},
-    "link": {"kind": "text", "label": "{link}"},
-    "image_url": {"kind": "image_url", "url": "{image_url}"},
-    "video_url": {"kind": "video_url", "url": "{video_url}"},
-}
-
-# 旧积木 type → 2.0 粗分类（仅用于没有 kind 的旧扁平块）
-_FLAT_TYPES = {"text", "heading", "image", "video", "media", "link", "button", "divider", "gap"}
-
-
 @dataclass
 class MigrationReport:
     migrated: bool = False  # 本次是否真的写入了 2.0 数据文件
     reason: str = ""  # 迁移 / 未迁移的原因（普通中文）
     routes: int = 0
-    templates: int = 0
     targets: int = 0
     fallback_routes: int = 0
     settings: int = 0
@@ -90,7 +72,6 @@ class MigrationReport:
             "migrated",
             "reason",
             "routes",
-            "templates",
             "targets",
             "fallback_routes",
             "settings",
@@ -108,7 +89,6 @@ class MigrationReport:
 
 @dataclass
 class ConversionResult:
-    templates: list[dict] = field(default_factory=list)
     routes: list[dict] = field(default_factory=list)
     settings: dict = field(default_factory=dict)
     report: MigrationReport = field(default_factory=MigrationReport)
@@ -205,160 +185,6 @@ def _route_target_key(t: TargetRef) -> tuple[str, str, str]:
 
 
 # ============================================================
-# 模板转换
-# ============================================================
-
-
-def _flat_from_data_block(b: dict, warnings: list[str]) -> list[dict]:
-    """旧「data 积木」→ 2.0 扁平积木列表（0 个或多个）。"""
-    t = str(b.get("type") or "").strip()
-    d = b.get("data") if isinstance(b.get("data"), dict) else {}
-
-    if t == "link" and (d.get("text") or d.get("url")):
-        return [{"kind": "link", "label": str(d.get("text") or d.get("url")).strip(), "url": str(d.get("url") or "").strip()}]
-    if t in _TOKEN_BLOCKS:
-        return [copy.deepcopy(_TOKEN_BLOCKS[t])]
-    if t == "text":
-        label = str(d.get("text") or "")
-        return [{"kind": "text", "label": label}] if label.strip() else []
-    if t == "heading":
-        out: list[dict] = []
-        title = str(d.get("title") or "").strip()
-        body = str(d.get("body") or "").strip()
-        if title:
-            out.append({"kind": "title", "label": title})
-        if body:
-            out.append({"kind": "text", "label": body})
-        return out
-    if t == "image":
-        return [{"kind": "image", "label": str(d.get("alt") or "")}]
-    if t == "video":
-        return [{"kind": "video", "label": str(d.get("alt") or "")}]
-    if t == "media":
-        out = []
-        img = str(d.get("image") or "").strip()
-        if img:
-            out.append({"kind": "image_url", "url": img})
-        title = str(d.get("title") or "").strip()
-        if title:
-            out.append({"kind": "title", "label": title})
-        desc = str(d.get("desc") or "").strip()
-        if desc:
-            out.append({"kind": "desc", "label": desc})
-        return out
-    if t == "button":
-        # 旧按钮不可配置：恒为「打开视频」→ {link}
-        return [{"kind": "link", "label": "打开视频", "url": "{link}"}]
-    if t == "divider":
-        return [{"kind": "divider"}]
-    warnings.append(f"不认识的旧积木类型「{t or '空'}」，已跳过")
-    return []
-
-
-def _convert_blocks(old_blocks: Any, tpl_name: str, warnings: list[str]) -> list[dict]:
-    """旧积木数组（data 风格 / 扁平风格混排）→ 2.0 归一化积木。"""
-    converted: list[dict] = []
-    for b in old_blocks if isinstance(old_blocks, list) else []:
-        if not isinstance(b, dict):
-            warnings.append(f"模板「{tpl_name}」里有一块不是对象，已跳过")
-            continue
-        has_kind = bool(b.get("kind"))
-        if has_kind and b.get("data") is None:
-            converted.append(dict(b))  # 扁平积木：原样交给归一化
-            continue
-        if b.get("data") is not None or str(b.get("type") or "") in _FLAT_TYPES or str(b.get("type") or "") in _TOKEN_BLOCKS:
-            pieces = _flat_from_data_block(b, warnings)
-            for piece in pieces:
-                piece["x"] = 0
-                piece["y"] = len(converted) * 44
-                converted.append(piece)
-            continue
-        warnings.append(f"不认识的旧积木「{b.get('type') or '空'}」，已跳过")
-
-    # 确定性的块 id：保留原有不重复的 id；缺失或重复的按顺序补 b1、b2…
-    seen: set[str] = set()
-    for i, b in enumerate(converted):
-        bid = str(b.get("id") or "")
-        if not bid or bid in seen:
-            bid = f"b{i + 1}"
-            n = i + 1
-            while bid in seen:
-                n += 1
-                bid = f"b{n}"
-            b["id"] = bid
-        seen.add(bid)
-    return normalize_blocks(converted)
-
-
-def _convert_mode(old: dict, name: str, warnings: list[str]) -> str:
-    raw = old.get("msg_type")
-    if raw is None or str(raw).strip() == "":
-        return "auto"
-    mode = str(raw).strip().lower()
-    if mode in ("auto", "markdown", "media"):
-        return mode
-    if mode == "plain":
-        warnings.append(f"模板「{name}」的类型「纯文本」在 2.0 合并为「自动」，已按自动处理")
-        return "auto"
-    warnings.append(f"模板「{name}」的类型「{raw}」无法识别，已按自动处理")
-    return "auto"
-
-
-def convert_templates(legacy: dict, warnings: list[str]) -> tuple[list[dict], dict[str, str]]:
-    """旧 templates[] → (2.0 模板列表, 名称→id 映射)。列表第一项始终是默认模板。"""
-    default_dict = defaults.default_template().to_dict()
-    converted: list[dict] = []
-    used_ids: set[str] = {defaults.DEFAULT_TEMPLATE_ID}
-    name_to_id: dict[str, str] = {}
-    raw_list = legacy.get("templates")
-    if not isinstance(raw_list, list):
-        raw_list = []
-
-    for idx, raw in enumerate(raw_list):
-        if not isinstance(raw, dict):
-            continue
-        if raw.get("auto"):
-            continue  # 旧版迁移时自动生成的模板（来自 header_template），不算用户模板
-        old_id = str(raw.get("id") or "").strip()
-        name = str(raw.get("name") or "").strip() or f"模板 {idx + 1}"
-        blocks = _convert_blocks(raw.get("blocks"), name, warnings)
-        if not blocks:
-            warnings.append(f"模板「{name}」没有可用的积木，已跳过")
-            continue
-        mode = _convert_mode(raw, name, warnings)
-        if raw.get("for_media"):
-            warnings.append(f"模板「{name}」的「媒体场景专用」标记未迁移（2.0 没有媒体专用模板）")
-
-        tid = old_id or f"tpl_{idx + 1}"
-        if tid == defaults.DEFAULT_TEMPLATE_ID:
-            # 用户自定义的默认模板：直接替换内置默认模板
-            default_dict = {"id": defaults.DEFAULT_TEMPLATE_ID, "name": name, "mode": mode, "blocks": blocks}
-            for issue in validate_template(default_dict):
-                warnings.append(f"模板「{name}」转换后需要调整：{issue}")
-            name_to_id.setdefault(name, defaults.DEFAULT_TEMPLATE_ID)
-            continue
-        if tid in used_ids:
-            base = tid
-            n = 2
-            while tid in used_ids:
-                tid = f"{base}_{n}"
-                n += 1
-            warnings.append(f"模板 id「{base}」重复，已改名为「{tid}」")
-        used_ids.add(tid)
-        tpl = Template(id=tid, name=name, mode=mode, blocks=blocks)
-        tpl_dict = tpl.to_dict()
-        for issue in validate_template(tpl_dict):
-            warnings.append(f"模板「{name}」转换后需要调整：{issue}")
-        converted.append(tpl_dict)
-        if name in name_to_id:
-            warnings.append(f"模板名称「{name}」重复，模板卡按名称引用时取第一个")
-        else:
-            name_to_id[name] = tid
-
-    return [default_dict, *converted], name_to_id
-
-
-# ============================================================
 # 规则转换
 # ============================================================
 
@@ -371,46 +197,13 @@ def _route_raw_targets(raw: dict) -> list[str]:
     return [single] if single else []
 
 
-def _resolve_card_templates(
-    card_id: str,
-    card: dict,
-    name_to_id: dict[str, str],
-    where: str,
-    warnings: list[str],
-) -> list[str]:
-    """模板卡 → 模板 id 序列；停用 / 缺失 / 空 → 空列表（改用默认模板）。"""
-    if not card.get("enabled", True):
-        warnings.append(f"{where}：模板卡「{card_id}」已停用，改用默认模板")
-        return []
-    names = _str_list(card.get("templates"))
-    ids: list[str] = []
-    for name in names:
-        tid = name_to_id.get(name)
-        if tid is None:
-            warnings.append(f"{where}：模板卡「{card_id}」里的模板「{name}」不存在，已跳过")
-            continue
-        if tid not in ids:
-            ids.append(tid)
-    if names and not ids:
-        warnings.append(f"{where}：模板卡「{card_id}」没有可用模板，改用默认模板")
-    return ids
+def convert_routes(legacy: dict, warnings: list[str]) -> tuple[list[dict], int, int]:
+    """旧 routes[] + default_target_group → (2.0 规则列表, 目标总数, 兜底规则数)。
 
-
-def convert_routes(
-    legacy: dict,
-    name_to_id: dict[str, str],
-    warnings: list[str],
-) -> tuple[list[dict], int, int]:
-    """旧 routes[] + template_cards + default_target_group → (2.0 规则列表, 目标总数, 兜底规则数)。"""
+    旧规则里的模板卡（tgt_cards / template_card）不转换：2.0 暂不提供自定义模板，
+    转换报告会把用过的模板与模板卡列为丢弃项。
+    """
     default_adapter = str(legacy.get("qq_adapter_id") or DEFAULT_QQ_ADAPTER).strip() or DEFAULT_QQ_ADAPTER
-
-    cards: dict[str, dict] = {}
-    for tc in legacy.get("template_cards") if isinstance(legacy.get("template_cards"), list) else []:
-        if isinstance(tc, dict) and str(tc.get("id") or "").strip():
-            cards[str(tc["id"]).strip()] = {
-                "enabled": bool(tc.get("enabled", True)),
-                "templates": _str_list(tc.get("templates")),
-            }
 
     routes: list[dict] = []
     used_ids: set[str] = set()
@@ -469,39 +262,11 @@ def convert_routes(
             SourceRef(kind="group", id=g) for g in groups
         ]
 
-        tgt_cards = raw.get("tgt_cards") if isinstance(raw.get("tgt_cards"), dict) else {}
-        legacy_tc = raw.get("template_card") if isinstance(raw.get("template_card"), dict) else None
-
-        targets: list[TargetRef] = []
-        for rt, ref in parsed:
-            tpl_ids: list[str] = []
-            where = f"规则「{name}」的目标「{rt}」"
-            if rt in tgt_cards:
-                card_id = str(tgt_cards.get(rt) or "").strip()
-                card = cards.get(card_id)
-                if card is None:
-                    warnings.append(f"{where}：模板卡「{card_id or '空'}」不存在，改用默认模板")
-                else:
-                    tpl_ids = _resolve_card_templates(card_id, card, name_to_id, where, warnings)
-            elif not tgt_cards and legacy_tc is not None:
-                names = _str_list(legacy_tc.get("templates"))
-                if names:
-                    tpl_ids = _resolve_card_templates(
-                        "（旧版规则模板卡）",
-                        {"enabled": bool(legacy_tc.get("enabled", True)), "templates": names},
-                        name_to_id,
-                        where,
-                        warnings,
-                    )
-            targets.append(
-                TargetRef(
-                    adapter_id=ref.adapter_id,
-                    kind=ref.kind,
-                    target_id=ref.target_id,
-                    templates=tpl_ids,
-                )
-            )
-            target_count += 1
+        targets = [
+            TargetRef(adapter_id=ref.adapter_id, kind=ref.kind, target_id=ref.target_id)
+            for _, ref in parsed
+        ]
+        target_count += len(targets)
 
         route = Route(
             id=rid,
@@ -569,9 +334,9 @@ _DROPPED_RULES: list[tuple[str, Any, str]] = [
         "二次验证方式选择（2.0 统一为扫码 + 短信验证码）",
     ),
     ("video_detail_enabled", lambda v: v is False, "关闭视频详情补全（2.0 始终补全标题与封面）"),
-    ("include_link", lambda v: v is False, "关闭视频卡片附带链接（2.0 由模板里的链接按钮决定）"),
-    ("markdown_enabled", lambda v: v is False, "关闭 Markdown 富文本（2.0 由模板类型与平台决定）"),
-    ("sanitize_body", lambda v: v is False, "关闭正文净化"),
+    ("include_link", lambda v: v is False, "关闭视频卡片附带链接（2.0 固定附带链接）"),
+    ("markdown_enabled", lambda v: v is False, "关闭 Markdown 富文本（2.0 暂不提供 Markdown 排版）"),
+    ("sanitize_body", lambda v: v is False, "关闭正文净化（2.0 固定净化正文）"),
     ("alert_only_once", lambda v: v is False, "关闭「同类告警只发一次」"),
 ]
 
@@ -701,7 +466,24 @@ def convert_settings(
 
     header = str(legacy.get("header_template") or "").strip()
     if header and header != DEFAULT_HEADER_TEMPLATE:
-        dropped.append(f"header_template：旧消息头模板「{header}」（2.0 用默认模板的头部行，可在模板里改）")
+        dropped.append(f"header_template：旧消息头模板「{header}」（2.0 暂不支持自定义消息头，使用内置格式）")
+
+    # 模板：2.0 暂不提供自定义模板（积木那套已整体移除，等界面阶段重新设计）
+    raw_tpls = legacy.get("templates") if isinstance(legacy.get("templates"), list) else []
+    tpl_names = [
+        str(t.get("name") or t.get("id") or f"模板 {i + 1}").strip()
+        for i, t in enumerate(raw_tpls)
+        if isinstance(t, dict) and not t.get("auto")
+    ]
+    raw_cards = legacy.get("template_cards") if isinstance(legacy.get("template_cards"), list) else []
+    card_count = sum(1 for c in raw_cards if isinstance(c, dict))
+    if tpl_names or card_count:
+        parts: list[str] = []
+        if tpl_names:
+            parts.append("旧模板" + "、".join(f"「{n}」" for n in tpl_names))
+        if card_count:
+            parts.append(f"{card_count} 张模板卡")
+        dropped.append("templates：" + "、".join(parts) + "未转换（2.0 暂不提供自定义模板，后续版本再处理）")
 
     sources_cfg = legacy.get("sources")
     if isinstance(sources_cfg, dict):
@@ -740,11 +522,9 @@ def convert_legacy(legacy: Any) -> ConversionResult:
     report = MigrationReport(fingerprint=fingerprint(legacy))
     warnings: list[str] = []
 
-    templates, name_to_id = convert_templates(legacy, warnings)
-    routes, target_count, fallback_count = convert_routes(legacy, name_to_id, warnings)
+    routes, target_count, fallback_count = convert_routes(legacy, warnings)
     settings, dropped, ignored = convert_settings(legacy, warnings)
 
-    report.templates = max(0, len(templates) - 1)  # 不计内置默认模板
     report.routes = max(0, len(routes) - fallback_count)
     report.targets = target_count
     report.fallback_routes = fallback_count
@@ -752,7 +532,7 @@ def convert_legacy(legacy: Any) -> ConversionResult:
     report.warnings = warnings
     report.dropped = dropped
     report.ignored_keys = ignored
-    return ConversionResult(templates=templates, routes=routes, settings=settings, report=report)
+    return ConversionResult(routes=routes, settings=settings, report=report)
 
 
 # ============================================================
@@ -793,7 +573,6 @@ def migrate_legacy(data_dir: str | os.PathLike, legacy: Any, *, now: float | Non
         return report
 
     payloads: list[tuple[str, Any]] = [
-        ("templates.json", {"version": DATA_VERSION, "templates": result.templates}),
         ("rules.json", {"version": DATA_VERSION, "routes": result.routes}),
         ("settings.json", {"version": DATA_VERSION, "settings": result.settings}),
     ]
@@ -803,7 +582,7 @@ def migrate_legacy(data_dir: str | os.PathLike, legacy: Any, *, now: float | Non
         prev_fp = str(prev.get("fingerprint") or "") if isinstance(prev, dict) else ""
         report.migrated = False
         if prev_fp and prev_fp != report.fingerprint:
-            report.reason = "2.0 数据已存在，未覆盖（旧数据与上次转换时不同；如需重新转换，请先备份并移除 rules.json / templates.json）"
+            report.reason = "2.0 数据已存在，未覆盖（旧数据与上次转换时不同；如需重新转换，请先备份并移除 rules.json / settings.json）"
         else:
             report.reason = "2.0 数据已存在，无需重复转换"
         if isinstance(prev, dict):
@@ -851,10 +630,10 @@ __all__ = [
     "convert_legacy",
     "convert_routes",
     "convert_settings",
-    "convert_templates",
     "fingerprint",
     "load_migration_report",
     "migrate_legacy",
+    "new_route_id",
     "parse_target",
     "umo_of",
 ]

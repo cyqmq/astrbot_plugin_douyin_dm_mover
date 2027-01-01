@@ -11,7 +11,6 @@ from typing import Any
 MESSAGE_KINDS = ("text", "image", "video_card", "emoji", "voice", "other")
 SOURCE_KINDS = ("private", "group")
 TARGET_KINDS = ("group", "private")
-TEMPLATE_MODES = ("auto", "markdown", "media")
 ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state")
 JOB_STATUSES = ("pending", "sending", "done", "failed")
 ACCOUNT_STATES = ("stopped", "logging_in", "online", "reconnecting", "needs_login")
@@ -28,7 +27,7 @@ RECOVERY_REASONS = {
 
 
 def new_id(prefix: str) -> str:
-    """生成带前缀的短 id（用于新建规则 / 模板 / 积木）。"""
+    """生成带前缀的短 id（用于新建规则等）。"""
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
@@ -88,7 +87,7 @@ class IncomingMessage:
 
 
 # ============================================================
-# 规则与模板（持久化到数据目录的 JSON）
+# 规则（持久化到数据目录的 JSON）
 # ============================================================
 
 
@@ -109,7 +108,6 @@ class TargetRef:
     adapter_id: str  # AstrBot 平台实例 id
     kind: str  # group | private
     target_id: str  # 群号或 QQ 号
-    templates: list[str] = field(default_factory=list)  # 模板 id 有序列表；空 = 默认模板
 
 
 @dataclass
@@ -136,7 +134,6 @@ class Route:
                     "adapter_id": t.adapter_id,
                     "kind": t.kind,
                     "target_id": t.target_id,
-                    "templates": list(t.templates),
                 }
                 for t in self.targets
             ],
@@ -159,8 +156,7 @@ class Route:
             target_id = str(t.get("target_id") or "")
             if not adapter_id or kind not in TARGET_KINDS or not target_id:
                 continue
-            tpls = [str(x) for x in (t.get("templates") or []) if str(x)]
-            targets.append(TargetRef(adapter_id=adapter_id, kind=kind, target_id=target_id, templates=tpls))
+            targets.append(TargetRef(adapter_id=adapter_id, kind=kind, target_id=target_id))
         types = [str(x) for x in (m.get("types") or []) if str(x) in MESSAGE_KINDS]
         return cls(
             id=str(data.get("id") or new_id("route")),
@@ -172,57 +168,29 @@ class Route:
         )
 
 
-@dataclass
-class Template:
-    id: str
-    name: str
-    mode: str = "auto"  # auto | markdown | media
-    blocks: list[dict] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "name": self.name,
-            "mode": self.mode,
-            "blocks": [dict(b) for b in self.blocks if isinstance(b, dict)],
-        }
-
-    @classmethod
-    def from_dict(cls, data: Any) -> Template:
-        data = data if isinstance(data, dict) else {}
-        mode = str(data.get("mode") or "auto")
-        blocks = data.get("blocks") if isinstance(data.get("blocks"), list) else []
-        return cls(
-            id=str(data.get("id") or new_id("tpl")),
-            name=str(data.get("name") or "未命名模板"),
-            mode=mode if mode in TEMPLATE_MODES else "auto",
-            blocks=[dict(b) for b in blocks if isinstance(b, dict)],
-        )
-
-
 # ============================================================
-# 渲染结果与投递任务
+# 待发送内容与投递任务
 # ============================================================
-
-
-@dataclass
-class Button:
-    label: str
-    url: str = ""
-    style: str = "primary"  # primary | default | success | danger
 
 
 @dataclass
 class RenderedMessage:
-    """渲染器输出的可发送单元（预览与实际发送同源）。"""
+    """排版后的可发送单元：一段文字 + 若干媒体（图片 / 视频 / 表情 / 语音）。"""
 
     text: str = ""
-    mode: str = "plain"  # plain | markdown | media
     media: list[Media] = field(default_factory=list)
-    buttons: list[Button] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {"text": self.text, "media": [asdict(m) for m in self.media]}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> RenderedMessage:
+        data = data if isinstance(data, dict) else {}
+        media: list[Media] = []
+        for m in data.get("media") or []:
+            if isinstance(m, dict):
+                media.append(Media(type=str(m.get("type") or ""), url=str(m.get("url") or ""), cover=str(m.get("cover") or "")))
+        return cls(text=str(data.get("text") or ""), media=media)
 
 
 @dataclass

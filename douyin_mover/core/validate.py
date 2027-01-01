@@ -24,7 +24,6 @@ _SETTING_KEYS = {
     "max_media_per_batch",
     "log_level",
     "alert_target",
-    "default_template_id",
 }
 
 
@@ -42,12 +41,7 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _check_target(
-    target: Any,
-    name: str,
-    template_ids: set[str] | None,
-    platform_ids: set[str] | None,
-) -> list[str]:
+def _check_target(target: Any, name: str, platform_ids: set[str] | None) -> list[str]:
     issues: list[str] = []
     if not isinstance(target, dict):
         return [f"规则「{name}」的目标格式不正确"]
@@ -62,24 +56,13 @@ def _check_target(
         issues.append(f"规则「{name}」的目标类型不正确（只能是群聊或私聊）")
     if not target_id:
         issues.append(f"规则「{name}」的目标缺少会话编号")
-    tpls = target.get("templates")
-    if tpls is not None and not isinstance(tpls, list):
-        issues.append(f"规则「{name}」的模板列表格式不正确")
-    elif tpls and template_ids is not None:
-        for tid in tpls:
-            if str(tid) not in template_ids:
-                issues.append(f"规则「{name}」引用了不存在的模板：{tid}")
     return issues
 
 
-def validate_routes(
-    routes: Any,
-    template_ids: set[str] | None = None,
-    platform_ids: set[str] | None = None,
-) -> list[str]:
+def validate_routes(routes: Any, platform_ids: set[str] | None = None) -> list[str]:
     """校验规则列表（Route 或原始 dict 均可）。
 
-    template_ids / platform_ids 传 None 表示不检查该项（例如还没加载模板或平台列表）。
+    platform_ids 传 None 表示不检查该项（例如还没加载平台列表）。
     """
     if not isinstance(routes, list):
         return ["规则列表格式不正确"]
@@ -121,7 +104,7 @@ def validate_routes(
         if not targets:
             issues.append(f"规则「{name}」没有目标")
         for t in targets:
-            issues.extend(_check_target(t, name, template_ids, platform_ids))
+            issues.extend(_check_target(t, name, platform_ids))
     return issues
 
 
@@ -136,7 +119,7 @@ def _int_in_range(settings: dict, key: str, low: int, high: int | None, label: s
     return []
 
 
-def validate_settings(settings: Any, template_ids: set[str] | None = None) -> list[str]:
+def validate_settings(settings: Any) -> list[str]:
     """校验设置（允许只传要改的键；未出现的键不检查）。"""
     if not isinstance(settings, dict):
         return ["设置格式不正确"]
@@ -175,10 +158,4 @@ def validate_settings(settings: Any, template_ids: set[str] | None = None) -> li
         issues.append("日志级别必须是 DEBUG / INFO / WARNING / ERROR")
     if "alert_target" in settings and not isinstance(settings["alert_target"], str):
         issues.append("告警会话必须是文本")
-    if "default_template_id" in settings:
-        tid = settings["default_template_id"]
-        if not isinstance(tid, str) or not tid.strip():
-            issues.append("默认模板不能为空")
-        elif template_ids is not None and tid not in template_ids:
-            issues.append(f"默认模板不存在：{tid}")
     return issues

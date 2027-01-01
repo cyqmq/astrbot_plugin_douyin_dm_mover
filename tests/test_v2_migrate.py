@@ -1,4 +1,4 @@
-"""2.0 第 2 步验收：轻量转换层（旧规则 / 模板 / 模板卡 / 设置 → 2.0 数据 + 报告）。"""
+"""2.0 第 2 步验收：轻量转换层（旧规则 / 设置 → 2.0 数据 + 报告；旧模板与模板卡暂不转换、列丢弃项）。"""
 
 from __future__ import annotations
 
@@ -6,13 +6,12 @@ import json
 from datetime import datetime
 
 from douyin_mover import migrate
-from douyin_mover.core import defaults, renderer, validate
-from douyin_mover.core.model import IncomingMessage, Source, TargetRef
-from douyin_mover.core.templates import validate_templates
+from douyin_mover.core import validate
+from douyin_mover.core.model import TargetRef
 
 
 def make_legacy() -> dict:
-    """一份贴近真实旧版的配置：扁平模板、data 风格模板、模板卡、多规则、被丢弃的设置。"""
+    """一份贴近真实旧版的配置：旧模板、模板卡、多规则、被丢弃的设置。"""
     return {
         "qq_adapter_id": "aiocqhttp",
         "header_template": "[转发] {source} {peer_name} · {time}",
@@ -30,20 +29,7 @@ def make_legacy() -> dict:
                 "msg_type": "markdown",
                 "blocks": [
                     {"id": "c1", "type": "text", "kind": "text", "label": "{source} · {peer_name} · {time}", "x": 0, "y": 0},
-                    {"id": "c2", "type": "text", "kind": "title", "label": "{title}", "x": 0, "y": 44},
-                    {"id": "c3", "type": "text", "kind": "desc", "label": "{desc}", "x": 0, "y": 88},
-                    {"id": "c4", "type": "image", "kind": "image", "label": "", "x": 0, "y": 132},
                     {"id": "c5", "type": "button", "kind": "link", "label": "打开视频", "url": "{link}", "style": "primary", "x": 0, "y": 176},
-                ],
-            },
-            {
-                "id": "tpl_legacy",
-                "name": "旧版卡片",
-                "msg_type": "plain",
-                "blocks": [
-                    {"type": "heading", "data": {"title": "{title}", "body": "{desc}"}},
-                    {"type": "image", "data": {"alt": "封面"}},
-                    {"type": "button", "data": {}},
                 ],
             },
             {"id": "tpl_empty", "name": "空模板", "blocks": [], "msg_type": "auto"},
@@ -51,7 +37,6 @@ def make_legacy() -> dict:
         "template_cards": [
             {"id": "tc1", "enabled": True, "templates": ["图文卡"]},
             {"id": "tc2", "enabled": False, "templates": ["图文卡"]},
-            {"id": "tc3", "enabled": True, "templates": ["不存在的模板"]},
         ],
         "routes": [
             {
@@ -70,7 +55,7 @@ def make_legacy() -> dict:
             {
                 "name": "旧规则模板卡",
                 "targets": ["aiocqhttp:GroupMessage:444"],
-                "template_card": {"enabled": True, "templates": ["旧版卡片"]},
+                "template_card": {"enabled": True, "templates": ["图文卡"]},
                 "match": {},
             },
             {"name": "停用模板卡", "targets": ["555"], "tgt_cards": {"555": "tc2"}, "match": {}},
@@ -97,7 +82,6 @@ def make_legacy() -> dict:
         "keyword_filters": "广告,代购",
         "senders_blacklist": "u9",
         "card_enabled": True,
-        "header_template": "[自定义] {peer_name}",
         "sources": {"douyin": {"enabled": True, "types": {"emoji": True, "voice": False, "text": True}}},
         "gateway_mode": "subprocess",
         "douyin_cookies": "sessionid=secret",
@@ -108,185 +92,6 @@ def make_legacy() -> dict:
 
 
 # ============================================================
-# 纯转换：模板
-# ============================================================
-
-
-def test_convert_templates_basic():
-    legacy = make_legacy()
-    warnings: list[str] = []
-    tpls, name_to_id = migrate.convert_templates(legacy, warnings)
-    ids = [t["id"] for t in tpls]
-    # 默认模板保留（旧 default 是 auto 模板，被跳过）；用户模板 2 个（空模板跳过）
-    assert ids == ["default", "tpl_flat", "tpl_legacy"]
-    assert name_to_id == {"图文卡": "tpl_flat", "旧版卡片": "tpl_legacy"}
-    by_id = {t["id"]: t for t in tpls}
-    assert by_id["default"]["name"] == "默认模板"
-    assert by_id["tpl_flat"]["mode"] == "markdown"
-    assert by_id["tpl_legacy"]["mode"] == "auto"  # plain → auto
-    assert any("纯文本" in w and "旧版卡片" in w for w in warnings)
-    assert any("空模板" in w for w in warnings)
-
-
-def test_convert_templates_flat_blocks_preserved_and_valid():
-    legacy = make_legacy()
-    tpls, _ = migrate.convert_templates(legacy, [])
-    flat = next(t for t in tpls if t["id"] == "tpl_flat")
-    assert [b["kind"] for b in flat["blocks"]] == ["text", "title", "desc", "image", "link"]
-    assert flat["blocks"][-1]["url"] == "{link}"
-    assert validate_templates(tpls) == []
-    # 渲染：正文/标题/按钮降级都出现
-    tpl = flat
-    msg = IncomingMessage(
-        id="c1:m1",
-        source=Source(kind="private", chat_id="u1", chat_name="阿明"),
-        kind="video_card",
-        text="视频文案",
-        title="视频标题",
-        link="https://www.douyin.com/video/1",
-        ts=datetime(2027, 1, 1, 14, 32).timestamp(),
-    )
-    out = renderer.render_template(tpl, msg, markdown=True)
-    assert out[0].text == "抖音 · 阿明 · 14:32\n\n# 视频标题\n\n视频文案"
-    assert out[0].buttons[0].label == "打开视频"
-
-
-def test_convert_templates_data_style_blocks():
-    legacy = make_legacy()
-    tpls, _ = migrate.convert_templates(legacy, [])
-    old = next(t for t in tpls if t["id"] == "tpl_legacy")
-    kinds = [b["kind"] for b in old["blocks"]]
-    assert kinds == ["title", "text", "image", "link"]
-    assert old["blocks"][0]["label"] == "{title}"
-    assert old["blocks"][1]["label"] == "{desc}"
-    assert old["blocks"][2]["label"] == "封面"
-    assert old["blocks"][3] == {**old["blocks"][3], "label": "打开视频", "url": "{link}"}
-    # 块 id 确定且唯一
-    ids = [b["id"] for b in old["blocks"]]
-    assert len(ids) == len(set(ids))
-
-
-def test_convert_templates_all_data_block_types_and_unknown():
-    legacy = {
-        "templates": [
-            {
-                "id": "t",
-                "name": "全类型",
-                "msg_type": "auto",
-                "blocks": [
-                    {"type": "text", "data": {"text": "正文"}},
-                    {"type": "source", "data": {}},
-                    {"type": "peer_name", "data": {}},
-                    {"type": "time", "data": {}},
-                    {"type": "title", "data": {}},
-                    {"type": "desc", "data": {}},
-                    {"type": "link", "data": {}},
-                    {"type": "image_url", "data": {}},
-                    {"type": "media", "data": {"image": "https://x/1.png", "title": "标题", "desc": "描述"}},
-                    {"type": "link", "data": {"text": "点我", "url": "https://x"}},
-                    {"type": "divider", "data": {}},
-                    {"type": "unknown_thing", "data": {}},
-                    {"type": "text", "data": {"text": "   "}},
-                    {"type": "video_url", "data": {}},
-                ],
-            }
-        ]
-    }
-    warnings: list[str] = []
-    tpls, _ = migrate.convert_templates(legacy, warnings)
-    blocks = tpls[1]["blocks"]
-    kinds = [b["kind"] for b in blocks]
-    assert kinds == [
-        "text",  # 正文
-        "text",  # {source}
-        "text",  # {peer_name}
-        "text",  # {time}
-        "text",  # {title}
-        "desc",  # {desc}
-        "text",  # {link}
-        "image_url",  # {image_url}
-        "image_url",  # media.image
-        "title",
-        "desc",
-        "link",
-        "divider",
-        "video_url",
-    ]
-    assert blocks[1]["label"] == "{source}"
-    assert blocks[7]["url"] == "{image_url}"
-    assert blocks[8]["url"] == "https://x/1.png"
-    assert blocks[11]["label"] == "点我"
-    assert blocks[13]["url"] == "{video_url}"
-    assert any("unknown_thing" in w for w in warnings)
-    # 旧模板里按钮夹在中间：2.0 要求按钮置底，转换只提示不丢弃
-    assert any("全类型" in w and "按钮必须位于所有其他积木之后" in w for w in warnings)
-    assert any("按钮必须位于所有其他积木之后" in issue for issue in validate_templates(tpls))
-
-
-def test_convert_templates_warns_when_converted_template_needs_adjustment():
-    legacy = {
-        "templates": [
-            {
-                "id": "bad",
-                "name": "视频在中间",
-                "blocks": [
-                    {"id": "a", "type": "text", "kind": "text", "label": "前", "x": 0, "y": 0},
-                    {"id": "b", "type": "image", "kind": "video", "label": "", "x": 0, "y": 44},
-                    {"id": "c", "type": "text", "kind": "text", "label": "后", "x": 0, "y": 88},
-                ],
-            }
-        ]
-    }
-    warnings: list[str] = []
-    tpls, _ = migrate.convert_templates(legacy, warnings)
-    assert any("视频在中间" in w and "需要调整" in w and "视频积木" in w for w in warnings)
-    # 仍然保留模板（不因为需要调整就丢掉用户模板）
-    assert [t["id"] for t in tpls] == ["default", "bad"]
-
-
-def test_convert_templates_user_default_replaces_builtin_default():
-    legacy = {
-        "templates": [
-            {
-                "id": "default",
-                "name": "我的默认",
-                "msg_type": "markdown",
-                "blocks": [{"id": "x", "type": "text", "kind": "text", "label": "自定义 {text}", "x": 0, "y": 0}],
-            }
-        ]
-    }
-    tpls, name_to_id = migrate.convert_templates(legacy, [])
-    assert [t["id"] for t in tpls] == ["default"]
-    assert tpls[0]["name"] == "我的默认"
-    assert tpls[0]["mode"] == "markdown"
-    assert tpls[0]["blocks"][0]["label"] == "自定义 {text}"
-    assert name_to_id["我的默认"] == "default"
-
-
-def test_convert_templates_duplicate_ids_and_names_and_for_media():
-    legacy = {
-        "templates": [
-            {"id": "dup", "name": "同名", "blocks": [{"id": "a", "type": "text", "kind": "text", "label": "A", "x": 0, "y": 0}]},
-            {"id": "dup", "name": "同名", "blocks": [{"id": "b", "type": "text", "kind": "text", "label": "B", "x": 0, "y": 0}]},
-            {
-                "id": "m",
-                "name": "媒体头",
-                "for_media": True,
-                "blocks": [{"id": "c", "type": "text", "kind": "text", "label": "M", "x": 0, "y": 0}],
-            },
-        ]
-    }
-    warnings: list[str] = []
-    tpls, name_to_id = migrate.convert_templates(legacy, warnings)
-    ids = [t["id"] for t in tpls]
-    assert ids == ["default", "dup", "dup_2", "m"]
-    assert name_to_id["同名"] == "dup"  # 名称重复取第一个
-    assert any("重复" in w and "dup_2" in w for w in warnings)
-    assert any("同名" in w for w in warnings)
-    assert any("媒体场景专用" in w for w in warnings)
-
-
-# ============================================================
 # 纯转换：规则
 # ============================================================
 
@@ -294,8 +99,7 @@ def test_convert_templates_duplicate_ids_and_names_and_for_media():
 def test_convert_routes():
     legacy = make_legacy()
     warnings: list[str] = []
-    tpls, name_to_id = migrate.convert_templates(legacy, warnings)
-    routes, target_count, fallback_count = migrate.convert_routes(legacy, name_to_id, warnings)
+    routes, target_count, fallback_count = migrate.convert_routes(legacy, warnings)
     by_id = {r["id"]: r for r in routes}
     assert [r["id"] for r in routes] == [
         "route_1",
@@ -315,42 +119,32 @@ def test_convert_routes():
     assert r1["fallback"] is False
     assert r1["match"] == {"sources": [{"kind": "private", "id": "u1"}], "types": ["video_card"]}
     assert r1["targets"] == [
-        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "111", "templates": ["tpl_flat"]},
-        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "222", "templates": ["tpl_flat"]},
+        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "111"},
+        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "222"},
     ]
 
     r2 = by_id["route_2"]
     assert r2["match"] == {"sources": [{"kind": "group", "id": "g1"}], "types": ["image"]}
-    assert r2["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "333", "templates": []}]
+    assert r2["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "333"}]
 
-    # 旧版规则级 template_card → 所有目标共用
+    # 旧规则级 template_card / tgt_cards 不影响目标转换（模板暂不迁移）
     r5 = by_id["route_5"]
-    assert r5["targets"] == [
-        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "444", "templates": ["tpl_legacy"]}
-    ]
-
-    # 停用卡 / 缺模板 / 不存在的卡 → 回退默认模板（空列表）
+    assert r5["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "444"}]
     for rid, tid in (("route_6", "555"), ("route_7", "666"), ("route_8", "777")):
-        assert by_id[rid]["targets"][0]["templates"] == []
-        assert by_id[rid]["targets"][0]["target_id"] == tid
+        assert by_id[rid]["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": tid}]
 
     fb = by_id["route_fallback"]
     assert fb["fallback"] is True
     assert fb["match"] == {"sources": [], "types": []}
-    assert fb["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "999", "templates": []}]
+    assert fb["targets"] == [{"adapter_id": "aiocqhttp", "kind": "group", "target_id": "999"}]
 
     joined = "\n".join(warnings)
     assert "规则「没有目标」没有目标，已跳过" in joined
     assert "规则「坏目标」的目标「not-a-target」无法识别" in joined
-    assert "模板卡「tc2」已停用" in joined
-    assert "模板卡「tc3」里的模板「不存在的模板」不存在" in joined
-    assert "模板卡「ghost」不存在" in joined
     assert "消息类型「bogus」无法识别" in joined
     assert "senders_include 已按私聊好友来源转换" in joined
-
     # 转换结果必须通过 2.0 校验
-    tpl_ids = {t["id"] for t in tpls}
-    assert validate.validate_routes(routes, template_ids=tpl_ids, platform_ids={"aiocqhttp"}) == []
+    assert validate.validate_routes(routes, platform_ids={"aiocqhttp"}) == []
 
 
 def test_convert_routes_multi_sources_and_dedupe_and_enabled():
@@ -364,7 +158,7 @@ def test_convert_routes_multi_sources_and_dedupe_and_enabled():
             }
         ]
     }
-    routes, target_count, fallback_count = migrate.convert_routes(legacy, {}, [])
+    routes, target_count, fallback_count = migrate.convert_routes(legacy, [])
     assert fallback_count == 0
     assert target_count == 2
     r = routes[0]
@@ -376,37 +170,18 @@ def test_convert_routes_multi_sources_and_dedupe_and_enabled():
         {"kind": "group", "id": "g2"},
     ]
     assert r["targets"] == [
-        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "1", "templates": []},
-        {"adapter_id": "aiocqhttp", "kind": "private", "target_id": "2", "templates": []},
+        {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "1"},
+        {"adapter_id": "aiocqhttp", "kind": "private", "target_id": "2"},
     ]
-
-
-def test_convert_routes_existing_tgt_cards_wins_over_legacy_template_card():
-    legacy = {
-        "template_cards": [{"id": "tc1", "enabled": True, "templates": ["T"]}],
-        "templates": [{"id": "t1", "name": "T", "blocks": [{"id": "a", "type": "text", "kind": "text", "label": "x", "x": 0, "y": 0}]}],
-        "routes": [
-            {
-                "name": "r",
-                "targets": ["1"],
-                "tgt_cards": {"1": "tc1"},
-                "template_card": {"enabled": True, "templates": ["不存在的"]},
-            }
-        ],
-    }
-    warnings: list[str] = []
-    _, name_to_id = migrate.convert_templates(legacy, warnings)
-    routes, _, _ = migrate.convert_routes(legacy, name_to_id, warnings)
-    assert routes[0]["targets"][0]["templates"] == ["t1"]
 
 
 def test_convert_routes_invalid_default_target_and_empty():
     warnings: list[str] = []
-    routes, count, fb = migrate.convert_routes({"default_target_group": "bad"}, {}, warnings)
+    routes, count, fb = migrate.convert_routes({"default_target_group": "bad"}, warnings)
     assert routes == [] and count == 0 and fb == 0
     assert any("默认目标群「bad」无法识别" in w for w in warnings)
-    assert migrate.convert_routes({}, {}, []) == ([], 0, 0)
-    assert migrate.convert_routes({"routes": "not-a-list"}, {}, []) == ([], 0, 0)
+    assert migrate.convert_routes({}, []) == ([], 0, 0)
+    assert migrate.convert_routes({"routes": "not-a-list"}, []) == ([], 0, 0)
 
 
 def test_parse_target_and_umo():
@@ -449,7 +224,7 @@ def test_convert_settings_mapping():
         "log_level": "WARNING",
         "alert_target": "aiocqhttp:GroupMessage:123456",
     }
-    assert validate.validate_settings(settings, template_ids={"default"}) == []
+    assert validate.validate_settings(settings) == []
     assert any("1800 秒" in w for w in warnings)
     assert any("不分批" in w for w in warnings)
 
@@ -457,9 +232,11 @@ def test_convert_settings_mapping():
     assert "keyword_filters" in joined
     assert "senders_blacklist" in joined
     assert "card_enabled" in joined
-    assert "header_template" in joined and "自定义" in joined
     assert "sources.douyin.types" in joined and "表情开" in joined
     assert "gateway_mode" in joined
+    # 旧模板 / 模板卡暂不转换：列为丢弃项，写清数量与名字
+    assert "templates：旧模板「图文卡」、「空模板」、2 张模板卡未转换" in joined
+    assert "暂不提供自定义模板" in joined
 
     # 工程配置不列在丢弃项里，只记键名
     assert "douyin_cookies" in ignored
@@ -467,8 +244,21 @@ def test_convert_settings_mapping():
     assert "qq_adapter_id" not in ignored
     assert "routes" not in ignored
     assert "draft" not in ignored
-    assert "header_template" not in ignored
+    assert "templates" not in ignored
+    assert "template_cards" not in ignored
     assert not any("secret" in line for line in dropped + ignored)
+
+
+def test_convert_settings_header_template_dropped():
+    legacy = {"header_template": "[自定义] {peer_name}"}
+    _, dropped, ignored = migrate.convert_settings(legacy, [])
+    assert any("header_template" in d and "自定义" in d and "内置格式" in d for d in dropped)
+    assert "header_template" not in ignored
+
+
+def test_convert_settings_no_templates_no_dropped_line():
+    _, dropped, _ = migrate.convert_settings({"routes": []}, [])
+    assert not any(d.startswith("templates：") for d in dropped)
 
 
 def test_convert_settings_disabled_switches_and_bad_values():
@@ -500,7 +290,6 @@ def test_convert_settings_disabled_switches_and_bad_values():
 def test_convert_legacy_report_counts():
     result = migrate.convert_legacy(make_legacy())
     r = result.report
-    assert r.templates == 2
     assert r.routes == 6
     assert r.fallback_routes == 1
     assert r.targets == 8
@@ -508,16 +297,16 @@ def test_convert_legacy_report_counts():
     assert r.migrated is False
     assert len(r.fingerprint) == 64
     # 输出可直接 JSON 序列化
-    json.dumps(result.templates, ensure_ascii=False)
     json.dumps(result.routes, ensure_ascii=False)
+    json.dumps(result.settings, ensure_ascii=False)
     json.dumps(r.to_dict(), ensure_ascii=False)
+    assert "templates" not in r.to_dict()
 
 
 def test_convert_legacy_is_deterministic_and_idempotent():
     legacy = make_legacy()
     a = migrate.convert_legacy(legacy)
     b = migrate.convert_legacy(legacy)
-    assert a.templates == b.templates
     assert a.routes == b.routes
     assert a.settings == b.settings
     assert a.report.to_dict() == b.report.to_dict()
@@ -528,18 +317,18 @@ def test_convert_legacy_is_deterministic_and_idempotent():
 def test_convert_legacy_handles_garbage():
     for bad in (None, [], "x", 123):
         result = migrate.convert_legacy(bad)
-        assert [t["id"] for t in result.templates] == ["default"]
         assert result.routes == []
         assert result.settings == {}
     result = migrate.convert_legacy({"templates": "nope", "routes": {"a": 1}, "template_cards": 5})
-    assert [t["id"] for t in result.templates] == ["default"]
     assert result.routes == []
+    assert not any(d.startswith("templates：") for d in result.report.dropped)
 
 
-def test_convert_legacy_empty_default_template_still_valid():
-    result = migrate.convert_legacy({})
-    assert result.templates[0]["blocks"] == defaults.default_template().blocks
-    assert validate_templates(result.templates) == []
+def test_old_report_with_templates_field_still_loads():
+    report = migrate.MigrationReport.from_dict({"routes": 2, "templates": 5, "dropped": ["x"]})
+    assert report.routes == 2
+    assert report.dropped == ["x"]
+    assert "templates" not in report.to_dict()
 
 
 # ============================================================
@@ -560,14 +349,12 @@ def test_migrate_writes_files_and_backup(tmp_path):
     report = migrate.migrate_legacy(tmp_path, legacy, now=1767250000.0)
     assert report.migrated is True
     assert report.reason == "已转换旧数据"
-    assert report.files == ["templates.json", "rules.json", "settings.json"]
+    assert report.files == ["rules.json", "settings.json"]
     name = f"migration_backup_{_stamp(1767250000.0)}.json"
     assert report.backup.endswith(name)
     assert (tmp_path / name).exists()
+    assert not (tmp_path / "templates.json").exists()
 
-    tpl_data = _read(tmp_path / "templates.json")
-    assert tpl_data["version"] == 1
-    assert [t["id"] for t in tpl_data["templates"]] == ["default", "tpl_flat", "tpl_legacy"]
     rules_data = _read(tmp_path / "rules.json")
     assert rules_data["version"] == 1
     assert [r["id"] for r in rules_data["routes"]][-1] == "route_fallback"
@@ -584,14 +371,13 @@ def test_migrate_writes_files_and_backup(tmp_path):
     assert saved_report.migrated is True
     assert saved_report.routes == report.routes
     # 转换后的数据能直接通过 2.0 校验
-    assert validate_templates(tpl_data["templates"]) == []
-    assert validate.validate_routes(rules_data["routes"], template_ids={t["id"] for t in tpl_data["templates"]}) == []
+    assert validate.validate_routes(rules_data["routes"], platform_ids={"aiocqhttp"}) == []
 
 
 def test_migrate_second_run_does_not_overwrite_or_duplicate(tmp_path):
     legacy = make_legacy()
     first = migrate.migrate_legacy(tmp_path, legacy, now=1767250000.0)
-    snapshot = {name: (tmp_path / name).read_text(encoding="utf-8") for name in ("templates.json", "rules.json", "settings.json")}
+    snapshot = {name: (tmp_path / name).read_text(encoding="utf-8") for name in ("rules.json", "settings.json")}
     second = migrate.migrate_legacy(tmp_path, legacy, now=1767250100.0)
     assert second.migrated is False
     assert "无需重复转换" in second.reason
@@ -616,12 +402,12 @@ def test_migrate_reports_when_legacy_changed_but_data_exists(tmp_path):
 def test_migrate_fills_only_missing_files(tmp_path):
     legacy = make_legacy()
     migrate.migrate_legacy(tmp_path, legacy, now=1767250000.0)
-    templates_before = (tmp_path / "templates.json").read_text(encoding="utf-8")
+    settings_before = (tmp_path / "settings.json").read_text(encoding="utf-8")
     (tmp_path / "rules.json").unlink()
     report = migrate.migrate_legacy(tmp_path, legacy, now=1767250300.0)
     assert report.migrated is True
     assert report.files == ["rules.json"]
-    assert (tmp_path / "templates.json").read_text(encoding="utf-8") == templates_before
+    assert (tmp_path / "settings.json").read_text(encoding="utf-8") == settings_before
     assert (tmp_path / "rules.json").exists()
     assert report.backup.endswith(f"migration_backup_{_stamp(1767250300.0)}.json")
     assert len(list(tmp_path.glob("migration_backup_*.json"))) == 2
@@ -650,3 +436,4 @@ def test_migrate_creates_data_dir(tmp_path):
     report = migrate.migrate_legacy(target, make_legacy(), now=1767250000.0)
     assert report.migrated is True
     assert (target / "rules.json").exists()
+    assert (target / "settings.json").exists()
