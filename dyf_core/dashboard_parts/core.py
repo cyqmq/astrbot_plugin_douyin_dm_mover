@@ -105,6 +105,8 @@ class CoreMixin:
         return {
             "auth_state": self.gateway.auth_state.value,
             "login_in_progress": bool(getattr(self.gateway, "login_in_progress", False)),
+            "mfa_waiting": bool(getattr(self.gateway, "mfa_waiting", False)),
+            "mfa_mobile": str(getattr(self.gateway, "mfa_mobile", "") or ""),
             "self_uid": self.gateway.self_uid,
             "gateway_mode": str(cfg.get("gateway_mode") or "inprocess"),
             "douyin_enabled": bool(src.get("enabled", True)),

@@ -160,6 +160,8 @@ def test_smoke_endpoints():
         assert isinstance(st, dict)
         for key in (
             "auth_state",
+            "mfa_waiting",
+            "mfa_mobile",
             "routes",
             "failed_cache",
             "receiver",
@@ -170,6 +172,7 @@ def test_smoke_endpoints():
         ):
             assert key in st
         assert st["auth_state"] == "ok"
+        assert st["mfa_waiting"] is False
         assert st["routes"] == 0
         assert st["failed_cache"] == 0
         assert st["receiver_protocol"] == "desktop_frontier"
@@ -301,3 +304,30 @@ def test_templates_set_roundtrip(monkeypatch):
     assert got["ok"] is True
     assert [t["id"] for t in got["templates"]] == ["t1"]
     assert got["templates"][0]["blocks"][0]["label"] == "hello"
+
+
+def test_code_waiter_waiting_flag():
+    import threading
+    import time
+
+    from dyf_gateway.douyin.login.waiter import CodeWaiter
+
+    waiter = CodeWaiter("manual_command", 60)
+    assert waiter.waiting is False
+    out = {}
+
+    def run():
+        out["code"] = waiter.code_source("138****0000", lambda: None)
+
+    t = threading.Thread(target=run)
+    t.start()
+    for _ in range(100):
+        if waiter.waiting:
+            break
+        time.sleep(0.01)
+    assert waiter.waiting is True
+    assert waiter.mobile == "138****0000"
+    waiter.submit("123456")
+    t.join(5)
+    assert out["code"] == "123456"
+    assert waiter.waiting is False

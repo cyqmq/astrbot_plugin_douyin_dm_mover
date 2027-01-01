@@ -4,16 +4,15 @@ import { store } from '../../composables/store.js'
 import { followFriend, importCookies, loadFriends } from '../../composables/actions.js'
 
 const q = ref('')
-const followed = reactive({}) // uid -> true 本会话已回关
+const followed = reactive({})
 const showImport = ref(false)
 const importing = ref(false)
 const imp = reactive({ cookie_str: '', ts_sign: '', private_key: '', client_cert: '', server_cert: '' })
 
 async function doImport() {
-  if (!imp.cookie_str.trim()) { store.friendsDetail = '请粘贴 Cookie 串'; return }
+  if (!imp.cookie_str.trim()) { store.friendsDetail = '请先粘贴 Cookie'; return }
   importing.value = true
-  const payload = { ...imp }
-  const ok = await importCookies(payload)
+  const ok = await importCookies({ ...imp })
   importing.value = false
   if (ok) {
     showImport.value = false
@@ -36,12 +35,11 @@ async function doFollow(f) {
   if (!f || followed[f.uid]) return
   if (await followFriend(f)) followed[f.uid] = true
 }
-// 三态：'' 未回关 | '已回关'（乐观）| '互关' | '已关注'（持久）
 function stateOf(f) {
   if (followed[f.uid]) return '已回关'
   const fs = Number(f.follow_status || 0)
   const fs2 = Number(f.follower_status || 0)
-  if (fs >= 1 && fs2) return '互关'
+  if (fs >= 1 && fs2) return '互相关注'
   if (fs >= 1) return '已关注'
   return ''
 }
@@ -56,57 +54,54 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="page-stack friends-page">
+  <section class="stack">
     <div class="toolbar">
-      <div class="search-box">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.5-4.5"/></svg>
-        <input v-model="q" type="search" placeholder="搜索昵称 / 备注 / UID…" @focus="onFocus">
+      <div class="search">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-4.5-4.5"/></svg>
+        <input v-model="q" class="input" type="search" placeholder="搜索昵称 / 备注…" @focus="onFocus">
       </div>
       <div class="toolbar-actions">
-        <button type="button" title="强制重拉好友列表，跳过 300s 缓存" @click="loadFriends(true)">刷新</button>
-        <button type="button" title="手动导入 www 网页登录 Cookie" @click="showImport = !showImport">
-          {{ showImport ? '收起导入' : '导入 Cookie' }}
-        </button>
         <span class="muted">{{ store.friends.length }} 位好友</span>
+        <button class="btn sm" type="button" @click="loadFriends(true)">刷新</button>
+        <button class="btn sm" type="button" @click="showImport = !showImport">{{ showImport ? '收起' : '导入网页登录状态' }}</button>
       </div>
     </div>
 
-    <div v-if="showImport" class="panel import-panel">
-      <div class="panel-head">
-        <div class="panel-title"><span class="panel-dot"></span><h2>导入 www 网页登录 Cookie</h2></div>
-        <button class="mini ghost" type="button" @click="showImport = false">取消</button>
+    <div v-if="showImport" class="card">
+      <div class="card-h">
+        <div class="card-title">导入网页登录状态</div>
+        <button class="btn sm ghost" type="button" @click="showImport = false">取消</button>
       </div>
-      <p class="hint-note">浏览器打开 www.douyin.com 登录后复制完整 Cookie 串；票据可自动解析，或手动补填 ts_sign / private_key / client_cert / server_cert。</p>
-      <textarea v-model="imp.cookie_str" rows="4" spellcheck="false" placeholder="粘贴 Cookie 串（含 sessionid）"></textarea>
-      <div class="import-grid">
-        <input v-model="imp.ts_sign" type="text" placeholder="ts_sign（可选）">
-        <input v-model="imp.client_cert" type="text" placeholder="client_cert（可选）">
-        <input v-model="imp.private_key" type="text" placeholder="private_key（可选）">
-        <input v-model="imp.server_cert" type="text" placeholder="server_cert（可选）">
-      </div>
-      <div class="bar">
-        <button class="primary" type="button" :disabled="importing" @click="doImport">{{ importing ? '导入中…' : '导入' }}</button>
-        <button type="button" @click="showImport = false">取消</button>
-      </div>
-    </div>
-
-    <div v-if="store.friendsDetail" class="inline-alert">{{ store.friendsDetail }}</div>
-
-    <div class="friend-grid">
-      <div v-for="f in filtered" :key="f.uid" class="friend-card">
-        <div class="friend-avatar">
-          <img v-if="f.avatar" :src="f.avatar" alt="" @error="$event.target.style.display = 'none'">
-          <span>{{ (f.nickname || f.remark_name || '好').slice(0, 1) }}</span>
+      <div class="card-b col">
+        <p class="hint" style="margin:0">部分好友数据（关注 / 粉丝）需要浏览器打开 www.douyin.com 登录后复制完整 Cookie 串粘贴到这里；下面的票据一般不用填。</p>
+        <textarea v-model="imp.cookie_str" class="textarea" rows="4" spellcheck="false" placeholder="粘贴 Cookie 串（含 sessionid）"></textarea>
+        <div class="grid2">
+          <input v-model="imp.ts_sign" class="input" type="text" placeholder="ts_sign（可选）">
+          <input v-model="imp.client_cert" class="input" type="text" placeholder="client_cert（可选）">
+          <input v-model="imp.private_key" class="input" type="text" placeholder="private_key（可选）">
+          <input v-model="imp.server_cert" class="input" type="text" placeholder="server_cert（可选）">
         </div>
-        <div class="friend-info">
+        <div class="row">
+          <button class="btn primary" type="button" :disabled="importing" @click="doImport">{{ importing ? '导入中…' : '导入' }}</button>
+          <button class="btn" type="button" @click="showImport = false">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="store.friendsDetail" class="alert">{{ store.friendsDetail }}</div>
+
+    <div class="people-grid">
+      <div v-for="f in filtered" :key="f.uid" class="card person">
+        <span class="avatar">{{ (f.nickname || f.remark_name || '好').slice(0, 1) }}</span>
+        <div class="person-main">
           <strong>{{ f.nickname || f.remark_name || '好友' }}</strong>
-          <span class="muted">{{ f.uid }}<template v-if="f.sec_uid"> · {{ f.sec_uid }}</template></span>
+          <small>{{ f.remark_name && f.nickname && f.remark_name !== f.nickname ? '备注：' + f.remark_name : '抖音好友' }}</small>
         </div>
-        <button v-if="!stateOf(f)" class="mini fr-follow" type="button" title="回关该好友" @click="doFollow(f)">回关</button>
-        <span v-else class="fr-followed">{{ stateOf(f) }}</span>
+        <button v-if="!stateOf(f)" class="btn sm" type="button" @click="doFollow(f)">回关</button>
+        <span v-else class="badge">{{ stateOf(f) }}</span>
       </div>
-      <div v-if="store.friendsLoading" class="empty-state">加载中…</div>
-      <div v-else-if="!filtered.length" class="empty-state">{{ store.friendsDetail || '暂无好友（未登录或拉取失败）' }}</div>
+      <div v-if="store.friendsLoading" class="empty">正在加载好友…</div>
+      <div v-else-if="!filtered.length" class="empty">{{ store.friendsDetail || '暂无好友（未登录或还没有好友）' }}</div>
     </div>
   </section>
 </template>

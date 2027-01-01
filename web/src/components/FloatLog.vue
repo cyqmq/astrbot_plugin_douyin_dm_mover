@@ -8,7 +8,6 @@ const panel = ref(null)
 let timer = null
 let pullSeq = 0
 
-// 位置：localStorage 记住，默认右下角
 const pos = ref(loadPos())
 function loadPos() {
   try { const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null'); if (p && typeof p.x === 'number') return p } catch {}
@@ -22,27 +21,22 @@ function toggle() {
   if (store.floatLog.open) startPoll()
   else stopPoll()
 }
-function startPoll() {
-  stopPoll()
-  pull()
-  timer = setInterval(pull, 3000)
-}
+function startPoll() { stopPoll(); pull(); timer = setInterval(pull, 3000) }
 function stopPoll() { if (timer) { clearInterval(timer); timer = null } }
 async function pull() {
   const my = ++pullSeq
   const d = await apiGet('logs')
-  if (my !== pullSeq) return // 过期轮询结果丢弃，避免清空后旧数据回填
-  store.floatLog.logs = d.logs || []
+  if (my !== pullSeq) return
+  store.floatLog.logs = (d && d.logs) || []
 }
 async function clearLogs() {
-  pullSeq++                 // 使进行中的 pull 结果过期
-  store.floatLog.logs = []  // 乐观清空，立即反馈
+  pullSeq++
+  store.floatLog.logs = []
   const d = await apiPost('logs/clear')
-  toast(d.detail || '已清空')
-  await pull()              // 与后端同步（已空），保证最终一致
+  toast((d && d.detail) || '已清空')
+  await pull()
 }
 
-// 拖动：面板头部 + 胶囊（悬浮球）；拖动后抑制 click 防误展开
 let drag = null
 let suppressClick = false
 function onDown(e) {
@@ -65,7 +59,6 @@ function onUp() {
   savePos()
 }
 
-// 新日志在顶部：保持相对位置——在顶部则看最新，已滚动则补偿新增高度不跳动
 watch(() => store.floatLog.logs.length, (n, o) => {
   if (!store.floatLog.open) return
   const before = panel.value ? panel.value.scrollHeight : 0
@@ -74,7 +67,7 @@ watch(() => store.floatLog.logs.length, (n, o) => {
     if (!el) return
     const diff = el.scrollHeight - before
     if (el.scrollTop <= 1 || diff <= 0) { el.scrollTop = 0; return }
-    el.scrollTop += diff // 保持视觉相对位置
+    el.scrollTop += diff
   })
 })
 
@@ -86,20 +79,20 @@ onBeforeUnmount(stopPoll)
 
 <template>
   <div class="float-log" :style="{ left: pos.x + 'px', top: pos.y + 'px' }">
-    <template v-if="store.floatLog.open">
+    <div v-if="store.floatLog.open" class="fl-panel">
       <div class="fl-head" @pointerdown="onDown">
-        <span class="fl-title">调试日志</span>
-        <span class="fl-btns">
-          <button class="fl-btn" title="清屏" @click="clearLogs">清</button>
-          <button class="fl-btn" title="折叠" @click="store.floatLog.open = false; stopPoll()">–</button>
+        <span>运行日志</span>
+        <span>
+          <button class="fl-btn" title="清空" @click="clearLogs">清空</button>
+          <button class="fl-btn" title="收起" @click="store.floatLog.open = false; stopPoll()">收起</button>
         </span>
       </div>
-      <div class="fl-body" ref="panel">
+      <div ref="panel" class="fl-body">
         <div v-for="(l, i) in store.floatLog.logs" :key="i" class="fl-line" :class="lvlCls(l)" v-html="line(l)"></div>
         <div v-if="!store.floatLog.logs.length" class="fl-line finfo">暂无日志</div>
       </div>
-    </template>
-    <button v-else class="fl-ball" @pointerdown="onDown" @click="toggle" title="展开调试日志">
+    </div>
+    <button v-else class="fl-ball" @pointerdown="onDown" @click="toggle" title="展开运行日志">
       <span class="fl-dot"></span>日志
     </button>
   </div>

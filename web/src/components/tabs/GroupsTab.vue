@@ -4,21 +4,18 @@ import { store } from '../../composables/store.js'
 import { loadSourceGroups } from '../../composables/actions.js'
 
 const q = ref('')
-const sel = ref(null) // 选中群详情
+const sel = ref(null)
 const ROLE = { 1: '群主', 2: '管理员', 3: '成员' }
 
 const filtered = computed(() => {
   const s = q.value.trim().toLowerCase()
   const list = store.sourceGroups || []
   if (!s) return list
-  return list.filter(g =>
-    (g.name || '').toLowerCase().includes(s) ||
-    String(g.group_id || '').toLowerCase().includes(s))
+  return list.filter(g => (g.name || '').toLowerCase().includes(s) || String(g.group_id || '').toLowerCase().includes(s))
 })
-
-function roleOf(r) { return ROLE[Number(r || 0)] || '成员' }
-function avatarChar(g) { return (g.name || '群').slice(0, 1) }
-function lastSender(g) { return g.last_sender_nickname || g.last_sender_uid || '—' }
+const roleOf = r => ROLE[Number(r || 0)] || '成员'
+const avatarChar = g => (g.name || '群').slice(0, 1)
+const lastSender = g => g.last_sender_nickname || '—'
 function toggle(g) { sel.value = (sel.value && sel.value.group_id === g.group_id) ? null : g }
 
 onMounted(() => {
@@ -28,58 +25,49 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="page-stack groups-page">
+  <section class="stack">
     <div class="toolbar">
-      <div class="search-box">
-        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.5-4.5"/></svg>
-        <input v-model="q" type="search" placeholder="搜索群名 / 群 ID…">
+      <div class="search">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-4.5-4.5"/></svg>
+        <input v-model="q" class="input" type="search" placeholder="搜索群名…">
       </div>
       <div class="toolbar-actions">
-        <button type="button" title="强制重拉群列表" @click="loadSourceGroups(true)">刷新</button>
         <span class="muted">{{ store.sourceGroups.length }} 个群聊</span>
+        <button class="btn sm" type="button" @click="loadSourceGroups(true)">刷新</button>
       </div>
     </div>
 
-    <div v-if="store.sourceGroupsLoading" class="panel empty-state">加载中…</div>
-    <div v-else-if="!store.sourceGroups.length" class="panel empty-state">暂无群聊（未登录或拉取失败）</div>
+    <div v-if="store.sourceGroupsLoading" class="card empty">正在加载群聊…</div>
+    <div v-else-if="!store.sourceGroups.length" class="card empty">暂无群聊（未登录或还没有加入群）</div>
 
-    <div v-else class="gr-grid">
-      <button v-for="g in filtered" :key="g.group_id" class="gr-card" :class="{ sel: sel && sel.group_id === g.group_id }"
-        type="button" @click="toggle(g)">
-        <div class="gr-head">
-          <div class="gr-avatar">{{ avatarChar(g) }}</div>
-          <div class="gr-title">
-            <div class="gr-name">{{ g.name || '群聊' }}</div>
-            <div class="muted">{{ g.group_id }}</div>
-          </div>
-        </div>
-        <div class="gr-meta">
-          <span class="badge badge-idle">{{ g.member_count || 0 }} 人</span>
-          <span class="muted">最近：{{ lastSender(g) }}</span>
-        </div>
-        <div class="gr-more muted">{{ sel && sel.group_id === g.group_id ? '收起详情' : '点击查看成员' }}</div>
+    <div v-else class="people-grid">
+      <button v-for="g in filtered" :key="g.group_id" class="card person" :style="sel && sel.group_id === g.group_id ? 'border-color:var(--accent)' : ''" type="button" @click="toggle(g)">
+        <span class="avatar">{{ avatarChar(g) }}</span>
+        <span class="person-main" style="text-align:left">
+          <strong>{{ g.name || '群聊' }}</strong>
+          <small>{{ g.member_count || 0 }} 人 · 最近发言：{{ lastSender(g) }}</small>
+        </span>
+        <span class="badge">成员</span>
       </button>
     </div>
 
-    <div v-if="sel" class="panel gr-detail">
-      <div class="gr-detail-head">
-        <div class="gr-avatar">{{ avatarChar(sel) }}</div>
-        <div>
-          <strong>{{ sel.name || '群聊' }}</strong>
-          <div class="muted">{{ sel.group_id }} · {{ sel.member_count || 0 }} 人</div>
-        </div>
-        <button class="mini ghost" type="button" @click="sel = null">收起</button>
+    <div v-if="sel" class="card">
+      <div class="card-h">
+        <div class="card-title">{{ sel.name || '群聊' }} <span class="muted" style="font-weight:400">{{ sel.member_count || 0 }} 人</span></div>
+        <button class="btn sm ghost" type="button" @click="sel = null">收起</button>
       </div>
-      <ul class="list gr-members">
-        <li v-for="m in (sel.members || [])" :key="m.uid">
-          <img v-if="m.avatar" :src="m.avatar" class="gr-mavatar" alt="">
-          <span v-else class="gr-mavatar gr-mavatar-ph">{{ (m.nickname || '成').slice(0, 1) }}</span>
-          <span class="fr-name">{{ m.nickname || m.uid }}</span>
-          <span class="gr-role" :class="{ lead: Number(m.role) === 1 }">{{ roleOf(m.role) }}</span>
-          <span class="muted">{{ m.uid }}</span>
-        </li>
-        <li v-if="!(sel.members || []).length" class="empty">无成员数据（群列表仅返回前 100 人，更大群需 cmd=605 分页）</li>
-      </ul>
+      <div class="card-b">
+        <div class="list">
+          <div v-for="m in (sel.members || [])" :key="m.uid" class="list-item">
+            <span class="item-ico">{{ (m.nickname || '成').slice(0, 1) }}</span>
+            <div class="item-main row between">
+              <strong>{{ m.nickname || m.uid }}</strong>
+              <span class="badge" :class="{ 'badge-accent': Number(m.role) === 1 }">{{ roleOf(m.role) }}</span>
+            </div>
+          </div>
+          <div v-if="!(sel.members || []).length" class="empty">暂无成员信息</div>
+        </div>
+      </div>
     </div>
   </section>
 </template>

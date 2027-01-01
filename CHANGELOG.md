@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [1.55.0] - 2027-01-01
+
+### Changed
+- **Web 配置台整体重写（布局、文案、页面结构全部推倒重来）**：
+  - 外壳改为浅色卡片风：左侧分组导航（常用 / 设置 / 账号数据：首页、接收状态、消息记录、运行日志、转发规则、消息模板、限流与过滤、系统设置、抖音好友、抖音群聊）+ 顶栏（标题副标题、登录态与接收态芯片、自动刷新、刷新、主题切换）；窄屏（≤768px）折叠为顶部横向导航，侧栏底部收为账号头像。
+  - 全部文案改为通俗中文：去掉「总帧数 / 已解码 / 游标 / 网关模式 / 登录后端 / MFA / pbbp2 / LZ4 / QoS2 / Desktop Frontier / cmd=203/301」等工程术语；登录账号显示昵称（`GET profile`），不显示 UID 数字串；搬运记录/路由目标把 `aiocqhttp:GroupMessage:123` 这类内部标识转成「NapCat（QQ） 群 123」。
+  - 登录弹窗重做：已登录显示「已登录」勾选与昵称，不再常驻短信验证码框；只有后端确实在等待二次验证（`status.mfa_waiting` 为真）时才出现验证码输入，并显示掩码手机号（`mfa_mobile`）。
+  - 首页（`HomeTab`）全新：状态 Hero + 4 张指标卡（登录账号 / 消息接收 / 转发规则 / 搬运记录）+ 最近搬运 / 最近发私信的人，替代旧「搬运链路」。
+  - 转发规则页去掉 Vue Flow 拓扑图，改为「转发规则 / 来源 / 目标」三标签表单；保留 `scheduleLiveSave()` 自动保存与目标卡同步逻辑。
+  - 消息模板页沿用线性积木编辑（同类同行/拆行、拖拽排序、校验、实时预览），换用三栏卡片布局（模板列表 / 积木编辑 / QQ 预览），去掉「导出 JSON」等低频入口。
+  - 设置页只保留用户看得懂的项（外观与显示：主题、浮动日志、高级目标卡；消息接收 / 转发内容 / 默认目标与发送者过滤 / 运行）；`gateway_mode`、`login_backend`、`mfa_mode`、`device_id`、`self_uid`、Cookie 等工程配置不再展示，但后端 schema 与配置键保持不变。
+  - 策略页独立渲染分组配置（限流 / 去重 / 重试 / 过滤 / 告警），不再经 `ConfigTab` 中转。
+  - 删除旧前端组件与依赖文件：`Sidebar/MobileNav`、`flow/*`、`grid/*`、`blocks/*`、`cards/test/*`、`cards/MessageComposer|PhonePreview|PlaceholderLibrary|blockTypes`、`tabs/CardsTestTab|ConfigTab|OverviewTab`、`composables/useBlocks|useMediaQuery`（`@vue-flow/*`、`gridstack`、`vue-draggable-plus` 仍留在 `package.json` 但不再打包）。
+  - 新设计系统 `style.css` 重写（浅/深色变量、`.side/.topbar/.card/.btn/.seg/.list/.log-view/.tpl-layout/.modal` 等类）。
+
+### Added
+- 后端登录态新增二次验证等待标记：`CodeWaiter.waiting/mobile`、`Gateway.mfa_waiting/mfa_mobile`，`GET douyin_dm_mover/status` 返回 `mfa_waiting` 与 `mfa_mobile`（验证码等待期间才为真）。
+- 单测 `test_code_waiter_waiting_flag`；`test_dashboard` 断言 status 含新键。
+- `metadata.yaml` 版本升至 `1.55.0`；`README.md` / `DESIGN.md` / 桌面 UI 说明同步新控制台。
+
 ## [1.54.0] - 2027-01-01
 
 ### Added

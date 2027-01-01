@@ -1,8 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
-import {
-  store, RECEIVER_STATES, fmtTs, fmtRel, ICONS
-} from '../../composables/store.js'
+import { store, RECEIVER_STATES, fmtTs, fmtRel, ICONS } from '../../composables/store.js'
 import { refreshStatus, triggerRecovery } from '../../composables/actions.js'
 
 const recv = computed(() => store.receiver || {})
@@ -12,48 +10,31 @@ const recovering = ref(false)
 const refreshing = ref(false)
 
 const n = v => Number(v || 0)
-const metrics = computed(() => {
+const stats = computed(() => {
   const r = recv.value
   return [
-    { label: '总帧数', value: n(r.frames_total), sub: 'frames_total', tone: 'neutral' },
-    { label: '已解码', value: n(r.frames_decoded), sub: 'frames_decoded', tone: 'neutral' },
-    { label: '消息数', value: n(r.messages), sub: '实时推送解析成功', tone: 'ok' },
-    { label: 'ACK 回执', value: n(r.acks_sent), sub: 'QoS 确认帧', tone: 'ok' },
-    { label: '游标控制帧', value: n(r.control_frames), sub: 'frame_type 16 / 32', tone: 'neutral' },
-    { label: '去重丢弃', value: n(r.duplicates), sub: 'QoS2 游标去重', tone: n(r.duplicates) ? 'warn' : 'neutral' },
-    { label: '解码错误', value: n(r.decode_errors), sub: '单帧失败不中断', tone: n(r.decode_errors) ? 'bad' : 'neutral' },
-    { label: '重连次数', value: n(r.reconnects), sub: r.attempt ? `当前退避第 ${r.attempt} 次` : '指数退避 1s→30s', tone: n(r.reconnects) ? 'warn' : 'neutral' }
+    { label: '收到私信', value: n(r.messages), sub: '实时收到的消息数', tone: 'ok' },
+    { label: '重复已过滤', value: n(r.duplicates), sub: '同一条只转发一次', tone: n(r.duplicates) ? 'warn' : 'neutral' },
+    { label: '接收异常', value: n(r.decode_errors), sub: '自动忽略，不影响接收', tone: n(r.decode_errors) ? 'bad' : 'neutral' },
+    { label: '断线重连', value: n(r.reconnects), sub: r.attempt ? '正在重试第 ' + r.attempt + ' 次' : '断开后会自动重连', tone: n(r.reconnects) ? 'warn' : 'neutral' }
   ]
 })
 
-const cursor = computed(() => recv.value.cursors || {})
-const syncCards = computed(() => {
-  const s = sync.value
-  return [
-    { label: 'Checkpoint 会话', value: n(s.checkpoints), sub: s.persisted ? '已持久化' : '仅内存' },
-    { label: '补拉执行', value: n(s.recover_runs), sub: `失败 ${n(s.recover_failures)} 次` },
-    { label: '累计补拉消息', value: n(s.recovered_messages), sub: `涉及 ${n(s.recovered_threads)} 个会话` },
-    { label: '最近补拉', value: n(s.last_recovered), sub: s.last_recover_ts ? fmtRel(s.last_recover_ts) : '尚未补拉' }
-  ]
-})
-
-const frontierConfig = computed(() => {
+const configRows = computed(() => {
   const c = store.cfg || {}
   return [
-    ['断线自动补拉', c.frontier_recover_enabled ? '开启' : '关闭'],
-    ['补拉会话数', c.frontier_recover_conversations ?? 50],
-    ['每会话补拉条数', c.frontier_recover_messages ?? 50],
-    ['HTTP 超时', (c.frontier_http_timeout ?? 20) + ' 秒'],
-    ['游标持久化', c.frontier_cursor_persist === false ? '关闭' : '开启'],
-    ['心跳间隔', (c.frontier_heartbeat_seconds ?? 15) + ' 秒']
+    ['断线后自动补拉', c.frontier_recover_enabled === false ? '关闭' : '开启'],
+    ['检查最近多少个聊天', c.frontier_recover_conversations ?? 50],
+    ['每个聊天补拉多少条', c.frontier_recover_messages ?? 50]
   ]
 })
 
-const filteredLogs = computed(() => {
-  const re = /frontier|补拉|checkpoint|接收|连接|receiver|websocket|登录态|同步/i
-  return (store.logs || []).filter(l => re.test(String(l.msg || ''))).slice(0, 40)
+const recentLogs = computed(() => {
+  const re = /私信|接收|补拉|登录|断开|重连|连接|失败|失败|消息/i
+  return (store.logs || []).filter(l => re.test(String(l.msg || ''))).slice(0, 20)
 })
-const lvlClass = l => l.level === 'error' ? 'lv-error' : (l.level === 'warning' ? 'lv-warn' : 'lv-info')
+const lvlText = l => ({ error: '错误', warning: '警告', debug: '调试' }[String(l.level || '').toLowerCase()] || '普通')
+const lvlClass = l => ({ error: 'lv-error', warning: 'lv-warn', debug: 'lv-debug' }[String(l.level || '').toLowerCase()] || 'lv-info')
 
 async function onRefresh() {
   if (refreshing.value) return
@@ -68,133 +49,86 @@ async function onRecover() {
 </script>
 
 <template>
-  <section class="page-stack receiver-page">
-    <div class="panel receiver-hero" :class="'hero-' + stateMeta[0]">
-      <div class="receiver-hero-main">
-        <div class="receiver-state-row">
-          <span class="receiver-pulse" :class="'pulse-' + stateMeta[0]">
-            <span class="dot" :class="'dot-' + stateMeta[0]"></span>
-          </span>
+  <section class="stack">
+    <div class="card">
+      <div class="card-b" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+        <div class="row" style="gap:12px">
+          <span class="dot" :class="'dot-' + stateMeta[0]" style="width:14px;height:14px"></span>
           <div>
-            <div class="receiver-state-label">{{ stateMeta[1] }}</div>
-            <div class="receiver-state-sub">{{ stateMeta[2] }}</div>
+            <div style="font-size:18px;font-weight:700">{{ stateMeta[1] }}</div>
+            <div class="muted">{{ stateMeta[2] }}</div>
           </div>
         </div>
-        <div class="receiver-proto">
-          <span class="badge badge-accent">Desktop Frontier</span>
-          <span class="badge badge-idle">pbbp2</span>
-          <span class="badge badge-idle">LZ4</span>
-          <span class="badge badge-idle">QoS2 Cursor</span>
-        </div>
-        <div class="receiver-endpoint">
-          <span class="muted">WebSocket</span>
-          <code>{{ recv.url || 'wss://frontier100-normal.zijieapi.com/ws/v2' }}</code>
-        </div>
-        <div v-if="recv.last_error" class="receiver-error">
-          <strong>最近错误</strong>
-          <span>{{ recv.last_error }}</span>
-        </div>
-      </div>
-      <div class="receiver-hero-side">
-        <div class="receiver-side-row"><span class="muted">最近连接</span><strong>{{ fmtRel(recv.last_open_ts) }}</strong></div>
-        <div class="receiver-side-row"><span class="muted">最近断开</span><strong>{{ fmtRel(recv.last_close_ts) }}</strong></div>
-        <div class="receiver-side-row"><span class="muted">最近帧</span><strong>{{ fmtRel(recv.last_frame_ts) }}</strong></div>
-        <div class="receiver-side-row"><span class="muted">关闭码</span><strong>{{ recv.close_code ?? '—' }}</strong></div>
-        <div class="receiver-hero-actions">
-          <button class="primary" type="button" :disabled="recovering" @click="onRecover">
+        <div class="row wrap">
+          <span class="muted">最近收到消息：{{ recv.last_frame_ts ? fmtRel(recv.last_frame_ts) : '暂无' }}</span>
+          <button class="btn primary" type="button" :disabled="recovering" @click="onRecover">
             <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="ICONS.bolt"/></svg>
             {{ recovering ? '补拉中…' : '立即补拉' }}
           </button>
-          <button type="button" :disabled="refreshing" @click="onRefresh">
-            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="ICONS.refresh"/></svg>
-            刷新
-          </button>
+          <button class="btn" type="button" :disabled="refreshing" @click="onRefresh">刷新</button>
         </div>
+      </div>
+      <div v-if="recv.last_error" class="card-b" style="padding-top:0">
+        <div class="alert bad">最近一次异常：{{ recv.last_error }}</div>
       </div>
     </div>
 
-    <div class="metric-grid metric-grid-4">
-      <div v-for="m in metrics" :key="m.label" class="metric-card" :class="'tone-' + m.tone">
-        <div class="metric-label">{{ m.label }}</div>
-        <div class="metric-value">{{ m.value }}</div>
-        <div class="metric-sub">{{ m.sub }}</div>
+    <div class="grid4">
+      <div v-for="s in stats" :key="s.label" class="card stat">
+        <div class="stat-label">{{ s.label }}</div>
+        <div class="stat-value">{{ s.value }}</div>
+        <div class="stat-sub">{{ s.sub }}</div>
       </div>
     </div>
 
     <div class="grid2">
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title"><span class="panel-dot"></span><h2>连接与游标</h2></div>
-          <span class="muted">Frontier 会话</span>
-        </div>
-        <div class="kv-list">
-          <div class="kv-row"><span>协议</span><strong>{{ recv.protocol || 'desktop_frontier' }}</strong></div>
-          <div class="kv-row"><span>已连接</span><strong>{{ recv.connected ? '是' : '否' }}</strong></div>
-          <div class="kv-row"><span>已建立过连接</span><strong>{{ recv.opened ? '是' : '否' }}</strong></div>
-          <div class="kv-row"><span>文本帧</span><strong>{{ n(recv.text_frames) }}</strong></div>
-          <div class="kv-row"><span>游标文件</span><strong>{{ cursor.file_name || '—' }}</strong></div>
-          <div class="kv-row"><span>游标数量</span><strong>{{ n(cursor.count) }}</strong></div>
-          <div class="kv-row"><span>游标持久化</span><strong>{{ cursor.persisted ? '已开启' : '未开启' }}</strong></div>
-          <div class="kv-row"><span>关闭原因</span><strong>{{ recv.close_reason || '—' }}</strong></div>
-          <div class="kv-row"><span>最近连接时间</span><strong>{{ fmtTs(recv.last_open_ts) }}</strong></div>
-          <div class="kv-row"><span>最近帧时间</span><strong>{{ fmtTs(recv.last_frame_ts) }}</strong></div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title"><span class="panel-dot"></span><h2>断线补拉</h2></div>
-          <span class="badge" :class="sync.in_progress ? 'badge-warn' : (sync.seeded ? 'badge-ok' : 'badge-idle')">
-            {{ sync.in_progress ? '进行中' : (sync.seeded ? '已初始化' : '未初始化') }}
+      <div class="card">
+        <div class="card-h">
+          <div class="card-title">断线补拉</div>
+          <span class="badge" :class="sync.in_progress ? 'badge-warn' : (sync.seeded ? 'badge-ok' : 'badge')">
+            {{ sync.in_progress ? '补拉中' : (sync.seeded ? '已就绪' : '尚未就绪') }}
           </span>
         </div>
-        <div class="sync-cards">
-          <div v-for="c in syncCards" :key="c.label" class="sync-card">
-            <div class="sync-label">{{ c.label }}</div>
-            <div class="sync-value">{{ c.value }}</div>
-            <div class="sync-sub">{{ c.sub }}</div>
+        <div class="card-b">
+          <div class="kv">
+            <div class="kv-row"><span>已记录的聊天</span><strong>{{ n(sync.checkpoints) }} 个</strong></div>
+            <div class="kv-row"><span>累计补回消息</span><strong>{{ n(sync.recovered_messages) }} 条（{{ n(sync.recovered_threads) }} 个聊天）</strong></div>
+            <div class="kv-row"><span>上次补拉</span><strong>{{ sync.last_recover_ts ? fmtTs(sync.last_recover_ts) : '还没有补拉过' }}</strong></div>
+            <div class="kv-row"><span>补拉失败</span><strong>{{ n(sync.recover_failures) }} 次</strong></div>
+          </div>
+          <p class="hint" style="margin:12px 0 0">
+            首次连接时会记下每个聊天看到哪里；之后如果连接断了，重新连上会自动补回漏掉的私信。补回的历史消息只记录，不会再转发，避免刷屏。
+          </p>
+          <div v-if="sync.last_error" class="alert bad" style="margin-top:10px">{{ sync.last_error }}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <div class="card-title">接收设置</div>
+          <button class="btn sm ghost" type="button" @click="store.tab = 'settings'">去修改</button>
+        </div>
+        <div class="card-b">
+          <div class="kv">
+            <div v-for="[k, v] in configRows" :key="k" class="kv-row"><span>{{ k }}</span><strong>{{ v }}</strong></div>
+            <div class="kv-row"><span>上次连接</span><strong>{{ recv.last_open_ts ? fmtTs(recv.last_open_ts) : '—' }}</strong></div>
           </div>
         </div>
-        <div class="sync-meta">
-          <div class="kv-row"><span>自动补拉</span><strong>{{ sync.recover_enabled === false ? '关闭' : '开启' }}</strong></div>
-          <div class="kv-row"><span>检查会话数 / 每会话条数</span><strong>{{ sync.recover_conversations ?? '—' }} / {{ sync.recover_messages ?? '—' }}</strong></div>
-          <div class="kv-row"><span>首次初始化</span><strong>{{ fmtTs(sync.last_seed_ts) }}</strong></div>
-          <div class="kv-row"><span>最近补拉</span><strong>{{ fmtTs(sync.last_recover_ts) }}</strong></div>
-          <div class="kv-row"><span>最近同步</span><strong>{{ fmtTs(sync.last_sync_ts) }}</strong></div>
-          <div class="kv-row"><span>补拉批次数</span><strong>{{ n(sync.recover_batches) }}</strong></div>
-        </div>
-        <div v-if="sync.last_error" class="inline-alert">{{ sync.last_error }}</div>
-        <p class="hint-note">
-          首次连接会用 <code>cmd=203</code> 初始化各会话 checkpoint；断线重连后用 <code>cmd=301</code> 拉取遗漏历史，
-          通过独立批处理回调交付，<strong>不会触发实时路由转发</strong>。
-        </p>
       </div>
     </div>
 
-    <div class="grid2">
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title"><span class="panel-dot"></span><h2>接收配置</h2></div>
-          <button class="mini ghost" type="button" @click="store.tab = 'settings'">前往设置</button>
-        </div>
-        <div class="kv-list">
-          <div v-for="[k, v] in frontierConfig" :key="k" class="kv-row"><span>{{ k }}</span><strong>{{ v }}</strong></div>
-        </div>
+    <div class="card">
+      <div class="card-h">
+        <div class="card-title">最近接收日志</div>
+        <button class="btn sm ghost" type="button" @click="store.tab = 'logs'">查看全部日志</button>
       </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title"><span class="panel-dot"></span><h2>接收链路日志</h2></div>
-          <button class="mini ghost" type="button" @click="store.tab = 'logs'">全部日志</button>
+      <div class="log-view">
+        <div v-for="(l, i) in recentLogs" :key="i" class="log-line" :class="lvlClass(l)">
+          <span class="log-time">{{ fmtTs(l.ts) }}</span>
+          <span class="log-lv">{{ lvlText(l) }}</span>
+          <span class="log-msg">{{ l.msg }}</span>
         </div>
-        <div class="recv-logs">
-          <div v-for="(l, i) in filteredLogs" :key="i" class="recv-log-line" :class="lvlClass(l)">
-            <span class="recv-log-time">{{ fmtTs(l.ts) }}</span>
-            <span class="recv-log-lv">{{ l.level }}</span>
-            <span class="recv-log-msg">{{ l.msg }}</span>
-          </div>
-          <div v-if="!filteredLogs.length" class="empty">暂无接收链路日志</div>
-        </div>
+        <div v-if="!recentLogs.length" class="empty">暂无接收相关日志</div>
       </div>
     </div>
   </section>

@@ -449,6 +449,14 @@ class SubprocessGateway(MessageGateway):
     def submit_mfa_code(self, code: str) -> None:
         self._code_waiter.submit(code)
 
+    @property
+    def mfa_waiting(self) -> bool:
+        return bool(getattr(self._code_waiter, "waiting", False))
+
+    @property
+    def mfa_mobile(self) -> str:
+        return str(getattr(self._code_waiter, "mobile", "") or "")
+
     def _on_qr(self, url: str) -> None:
         self._last_qr_content = url
         self._emit_event(GatewayEvent("qr", url))

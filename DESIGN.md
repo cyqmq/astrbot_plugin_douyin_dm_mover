@@ -663,25 +663,39 @@ class DouyinForwardPlugin(Star):
   重载后恢复；`attach()`/`detach()` 随 `initialize`/`terminate` 启停。
 - **`RecentStore`**（`tracker.py`）：内存态最近发送者（60 条）与搬运记录（120 条，每目标一条），重启清空，仅供 Web 视图。
 - **`AlertService`**（`alert.py`）：`alert_target` 推送登录事件/二维码/MFA、登录态失效（`alert_only_once`）与全失败告警。
-- **Web 构建产物**：`web/`（Vue 3 + Vite + Vue Flow + GridStack）`npm run build` 输出到 `views/status/`
-  （`index.html`、`assets/`、`cards-test-components.html`）。
+- **Web 构建产物**：`web/`（Vue 3 + Vite；1.55.0 起不再使用 Vue Flow / GridStack）`npm run build` 输出到 `views/status/`
+  （`index.html`、`assets/`）。
 
-### 14.4 前端控制台（1.51.0 重写）
+### 14.4 前端控制台（1.55.0 整体重写）
 
-- **设计令牌**：`style.css` 定义浅/深色两套 CSS 变量（`--bg/--card/--text/--muted/--border/--ok/--bad/--warn/--accent/--accent-2/--side`），
+- **设计令牌**：`style.css` 定义浅/深色两套 CSS 变量（`--bg/--card/--text/--muted/--border/--ok/--bad/--warn/--accent/--accent-soft`），
   主题由 `html[data-theme]` 切换并持久化 `localStorage.dyf_theme`（`index.html` 首屏脚本避免闪烁）。
-- **外壳**：`.shell-side` 深色侧栏（分组导航 `NAV_GROUPS`：工作台 / 配置 / 数据，底部接收状态 + 账号卡）+ 顶栏
-  （面包屑、登录态芯片、接收态芯片、自动刷新开关与间隔、刷新、主题切换）。窄屏（≤768px）切换为底部导航 `MobileNav`
-  + 「更多」抽屉（`sheet-*`）；≤900px 栅格收为单列。全局样式不再使用无作用域的 `aside` 选择器（避免影响模板卡 `<aside class="col">`）。
-- **页面**：`OverviewTab`（Hero + 指标卡 + 搬运链路 + 最近动态）、`ReceiverTab`（连接状态、指标、连接与游标、断线补拉、
-  接收配置、接收链路日志、立即补拉）、`RoutesTab`（统计条 + 「路由编辑 / 来源与目标 / 拓扑总览」三种模式；表单化配置路由与目标，
-  `TopologyFlow` 以 `readonly` 只读总览展示关系）、`MonitorTab`（记录/发信者切换、搜索、仅失败）、
-  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（1.52.0 重做为积木行列表 + 积木库 + 常驻实时预览；1.53.0 支持按钮同行/拆行与「信息行」预设；1.54.0 支持卡片左右并排拼装成一行，后端 `_merge_inline_rows` 将同 y 文本块合并为一行，
-  元数据与校验在 `components/cards/kindInfo.js`；旧 A/B/C/D 组件保留为未挂载文件）、
-  `PolicyTab`、`SettingsTab`（外观与高级 + 分组配置）；配置表单由 `ConfigTab` + `ConfigField` 按 schema 类型渲染
-  （select/bool 开关/int/UMO/JSON/名单 chips）。
-- **状态与动作**：`composables/store.js`（全局单例 store、主题、图标、导航、接收器状态映射 `RECEIVER_STATES`）、
-  `actions.js`（`refreshStatus` 同步 `receiver`/`recovery`、`triggerRecovery`、`saveConfig` 返回结果）、`bootstrap.js`。
+- **外壳**：`.app` 左侧 `.side` 侧栏（品牌区、分组导航 `NAV_GROUPS`：常用 / 设置 / 账号数据，底部「消息接收」入口与账号按钮 `.user-btn`）
+  + 右侧 `.main`（顶栏 `.topbar`：标题/副标题、登录态与接收态 `.status-chip`、自动刷新开关与间隔、刷新、主题切换）。
+  窄屏（≤768px）侧栏收为顶部横向导航（品牌 logo + 可横向滑动的导航项 + 头像），顶栏动作换行；≤900px 栅格收为单列。
+- **页面**（`components/tabs/`）：
+  - `HomeTab`：状态 Hero + 4 张指标卡（登录账号昵称 / 消息接收 / 转发规则 / 搬运记录）+ 最近搬运 / 最近发私信的人。
+  - `ReceiverTab`：接收状态卡（立即补拉、刷新）、收到私信 / 重复已过滤 / 接收异常 / 断线重连 4 项指标、断线补拉统计、
+    接收设置摘要、最近接收日志。
+  - `MonitorTab`：搬运记录 / 最近私信分段切换、搜索、只看失败、清空记录。
+  - `LogsTab`：级别分段筛选（全部 / 普通 / 警告 / 错误 / 调试）、搜索、刷新、复制、清空。
+  - `RoutesTab`：「转发规则 / 来源 / 目标」三标签表单（不再使用 Vue Flow 拓扑图）；保留 `scheduleLiveSave()` 自动保存、
+    来源/好友/群聊下拉与目标卡同步逻辑；目标显示经 `umoText` 转为「NapCat（QQ） 群 123」。
+  - `CardsTab`：左模板列表 + 中积木编辑（同类积木同行/拆开、拖拽排序、校验、分类积木库含占位符与「信息行」预设）
+    + 右 QQ 实时预览；元数据与校验在 `components/cards/kindInfo.js`，预览渲染在 `components/cards/renderBlocks.js`
+    （1.52.0 线性积木编辑、1.53.0 按钮同行、1.54.0 卡片左右并排 + 后端 `_merge_inline_rows` 延续）。
+  - `FriendsTab`、`GroupsTab`：卡片网格 + 搜索 + 刷新；好友支持回关与导入网页登录状态。
+  - `PolicyTab`：限流与过滤分组配置，直接渲染 `ConfigField`，底部保存条（脏检查徽章 + 保存）。
+  - `SettingsTab`：外观与显示（主题、浮动日志、高级目标卡）+ 消息接收 / 转发内容 / 默认目标与发送者过滤 / 运行；
+    只展示用户可见配置，工程类键（`gateway_mode`、`login_backend`、`mfa_mode`、`device_id`、`self_uid`、Cookie 等）保留在 schema 中但不渲染。
+- **配置表单**：`ConfigField` 按 `SELECTS` / `UMO_KEYS` / `CHIP_KEYS` 与值类型渲染下拉 / 开关 / 数字 / 会话选择 / 名单 chips / 文本框。
+- **登录弹窗**：`LoginModal` 已登录显示「已登录」勾选与昵称（`GET profile`），不再常驻短信验证码框；
+  仅当 `store.mfaWaiting`（`status.mfa_waiting`）为真时显示验证码输入，并显示掩码手机号 `mfa_mobile`。
+- **状态与动作**：`composables/store.js`（全局单例 store、主题、图标、导航、通俗文案映射 `ST_MAP`/`RECEIVER_STATES`/`LABELS`/`SELECTS`/`SETTINGS_GROUPS`/`POLICY_GROUPS`/`umoText`）、
+  `actions.js`（`refreshStatus` 同步 `receiver`/`recovery`/`mfaWaiting`/`mfaMobile`、`loadProfile`、`triggerRecovery`、`saveConfig` 返回结果、`scheduleLiveSave`）、`bootstrap.js`。
+- **依赖清理**：`@vue-flow/*`、`gridstack`、`vue-draggable-plus` 不再被引用（保留在 `package.json`，构建不打包）；
+  旧组件 `Sidebar/MobileNav/flow/grid/blocks/cards/test/CardsTestTab/ConfigTab/OverviewTab` 与 `useBlocks/useMediaQuery` 已删除。
+- **后端配合**：`CodeWaiter.waiting/mobile`、`Gateway.mfa_waiting/mfa_mobile`，`GET status` 新增 `mfa_waiting`、`mfa_mobile`。
 
 ---
 

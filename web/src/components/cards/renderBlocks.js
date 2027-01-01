@@ -2,7 +2,12 @@
 // 与后端 _render_blocks 按同一 Schema 契约实现，保证预览与转发同源
 // 发布时后端用同一规则做最终渲染与校验
 
-import { placeholderToken } from './blockTypes.js'
+// 占位符积木 → token（与后端 _ALLOWED_PLACEHOLDERS 一致）
+const PLACEHOLDER_TOKENS = {
+  source: '{source}', peer_name: '{peer_name}', time: '{time}',
+  title: '{title}', desc: '{desc}', link: '{link}', image_url: '{image_url}'
+}
+const placeholderToken = (type) => PLACEHOLDER_TOKENS[type] || null
 
 // 按钮预设色（与后端 model.BUTTON_STYLES 一致；仅白名单可下发，任意 hex 无法被 AstrBot 渲染）
 export const BUTTON_STYLES = ['primary', 'default', 'success', 'danger']
