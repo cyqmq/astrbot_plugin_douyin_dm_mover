@@ -32,6 +32,20 @@ function delTpl(i) { card.templates.splice(i, 1) }
 
 <template>
   <div class="tcard">
+    <template v-if="d.readonly">
+      <div class="tc-head">
+        <span class="tc-ro-state" :class="{ off: !tc.enabled }">{{ tc.enabled ? '启用' : '停用' }}</span>
+        <span class="tc-ro-id">{{ tc.id }}</span>
+      </div>
+      <div class="tc-route">归属：{{ routeLabel }}</div>
+      <div class="tc-list">
+        <div v-for="(n, i) in tc.templates" :key="i" class="tc-item">
+          <span class="tc-name" :title="n">{{ n }}</span>
+        </div>
+        <div v-if="!tc.templates.length" class="tc-empty">未选择模板（直连）</div>
+      </div>
+    </template>
+    <template v-else>
     <div class="tc-head">
       <label class="tc-toggle" title="启用模板卡替换发送；关闭=直连（走现有转发）">
         <input type="checkbox" class="nodrag" :checked="tc.enabled" @change="toggleEnabled">
@@ -59,6 +73,7 @@ function delTpl(i) { card.templates.splice(i, 1) }
       </div>
       <div v-if="!tc.templates.length" class="tc-empty">未选择模板（直连）</div>
     </div>
+    </template>
     <Handle type="target" :position="Position.Left" title="接路由（归属该路由）" />
     <Handle type="source" :position="Position.Right" title="连向目标（写该路由 tgt_cards 映射）" />
   </div>

@@ -10,7 +10,12 @@ const advanced = props.data.advanced
 const ad = computed(() => t.adapter || 'aiocqhttp')
 const kind = computed(() => (t.kind === 'private' ? 'private' : (t.kind === 'qq_group' ? 'group' : (t.kind || 'group'))))
 const umo = computed(() => ad.value + ':' + (kind.value === 'private' ? 'PrivateMessage' : 'GroupMessage') + ':' + (t.value || ''))
-const count = computed(() => store.routes.filter(r => r.target === umo.value).length)
+const count = computed(() => store.routes.filter(r => r.target === umo.value || (Array.isArray(r.targets) && r.targets.includes(umo.value))).length)
+const ro = computed(() => !!props.data.readonly)
+const platformName = computed(() => {
+  const p = selPlatform.value
+  return p ? (p.name || p.type || ad.value) : ad.value
+})
 const selPlatform = computed(() => store.platforms.find(p => p.id === ad.value) || null)
 const isOfficial = computed(() => (selPlatform.value ? selPlatform.value.type === 'qq_official' : ad.value === 'qq_official'))
 
@@ -42,6 +47,19 @@ onMounted(() => { if (!store.umos.length) loadUmOs() })
 
 <template>
   <div class="target-card">
+    <template v-if="ro">
+      <div class="tc-head">目标{{ advanced ? '（高级）' : '' }}</div>
+      <div class="rc-ro-line"><span class="rc-k">平台</span><span class="rc-v">{{ platformName }}</span></div>
+      <template v-if="advanced">
+        <div class="rc-ro-line"><span class="rc-k">群号</span><span class="rc-v">{{ t.group || '未填写' }}</span></div>
+      </template>
+      <template v-else>
+        <div class="rc-ro-line"><span class="rc-k">类型</span><span class="rc-v">{{ kind === 'private' ? '私聊' : '群聊' }}</span></div>
+        <div class="rc-ro-line"><span class="rc-k">{{ kind === 'private' ? 'OpenID' : '群号' }}</span><span class="rc-v">{{ t.value || '未填写' }}</span></div>
+      </template>
+      <div class="tc-sub">{{ count }} 条路由指向</div>
+    </template>
+    <template v-else>
     <div class="tc-head">目标{{ advanced ? '（高级）' : '' }}
       <span class="rc-btns" style="float:right"><button class="danger nodrag" title="删除目标" @click="data.del(t)">×</button></span>
     </div>
@@ -92,6 +110,7 @@ onMounted(() => { if (!store.umos.length) loadUmOs() })
       </div>
     </template>
     <div class="tc-sub">{{ count }} 条路由指向</div>
+    </template>
     <Handle type="target" :position="Position.Left" title="接收路由连接（从路由卡右桩拖来）" />
   </div>
 </template>

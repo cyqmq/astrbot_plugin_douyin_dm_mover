@@ -10,7 +10,7 @@ const src = computed(() => d.source || { uid: '', nickname: '', type: 'friend' }
 const isGroup = computed(() => src.value.type === 'group')
 
 const search = ref('')
-const open = ref(true) // 常态展开：下拉始终显示好友/群列表，搜索框直接过滤
+const open = ref(!props.data.readonly) // 常态展开：下拉始终显示好友/群列表，搜索框直接过滤（只读总览不展开）
 
 // 好友即时过滤：昵称/备注/UID 子串匹配（大小写不敏感）
 const filtered = computed(() => {
@@ -79,6 +79,11 @@ function setNick(e) { src.value.nickname = e.target.value; scheduleLiveSave() }
 
 <template>
   <div class="vf-src">
+    <template v-if="d.readonly">
+      <span class="src-mode-tag">{{ isGroup ? '群聊' : '好友' }}</span>
+      <span class="src-picked">{{ (isGroup ? (src.group_name || src.group_id) : (src.nickname || src.uid)) || '未选择来源' }}</span>
+    </template>
+    <template v-else>
     <div class="src-mode nodrag">
       <button :class="{ on: !isGroup }" @click="setMode('friend')">好友</button>
       <button :class="{ on: isGroup }" @click="setMode('group')">群聊</button>
@@ -86,7 +91,7 @@ function setNick(e) { src.value.nickname = e.target.value; scheduleLiveSave() }
     <div class="src-dropwrap">
       <input class="nodrag src-search" :placeholder="isGroup ? '搜索群名/群ID…' : '搜索好友昵称/备注/UID…'"
         v-model="search" @focus="onFocus">
-      <div v-if="open" class="nodrag src-drop">
+      <div v-if="open && !d.readonly" class="nodrag src-drop">
         <template v-if="!isGroup">
           <div v-if="store.friendsLoading" class="src-drop-empty">加载中…</div>
           <div v-else-if="!filtered.length" class="src-drop-empty">无匹配好友</div>
@@ -125,6 +130,7 @@ function setNick(e) { src.value.nickname = e.target.value; scheduleLiveSave() }
     </template>
     <button class="mini nodrag" :title="isGroup ? '强制重拉群列表' : '强制重拉好友列表'" @click="refresh">↻ 刷新</button>
     <button class="mini danger nodrag" title="移除该来源" @click="d.del(src)">×</button>
+    </template>
     <Handle type="source" :position="Position.Right" title="拖到路由卡左侧连接桩（连入路由）" />
   </div>
 </template>

@@ -1,144 +1,372 @@
 <script setup>
-// 卡片测试页——几何布局（封闭外框，A/B/C/D 四区，CSS Grid）：
-//   列：A 左全高长条 | B 中上最大 | D 右上长条（上排）
-//   行：上排 B/D | 下排 C（列 2-3，宽 = B+D）
-// 各区域独立组件（cards/test/*），父层只负责网格定位与共享状态，不写区域内部。
-// 共享状态：templates（模板列表）+ selectedId（当前选中，驱动 B 区预览）。
-import { ref, computed, onMounted } from 'vue'
+// 模板卡编辑页：线性积木列表 + 积木库 + 常驻实时预览。
+// 数据模型不变：模板 blocks 仍为扁平卡（{id,type,kind,label,url,style,value,x,y}），
+// 后端按 (y,x) 排序渲染；本编辑器统一按列表顺序写回 y = index * 44、x = 0。
+// 约束与后端 templates_set 一致：视频最多 1 个且只能首/末位；按钮最多 5 个且位于所有积木之后。
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { apiGet, apiPostBody, toast } from '../../composables/store.js'
 import { renderPreview } from '../cards/renderBlocks.js'
-import TestRegionA from '../cards/test/TestRegionA.vue'
-import TestRegionB from '../cards/test/TestRegionB.vue'
-import TestRegionC from '../cards/test/TestRegionC.vue'
-import TestRegionD from '../cards/test/TestRegionD.vue'
+import {
+  KIND_INFO, KIND_ORDER, kindInfo, isVideoKind, isButtonKind,
+  PALETTE, PALETTE_CATS, normalizeTemplates, normalizeBlock, applyOrder,
+  validateBlockLocal, validateTemplate, genBlockId,
+} from '../cards/kindInfo.js'
+
+const MSG_TYPES = [
+  { id: 'auto', label: '自动' },
+  { id: 'markdown', label: 'Markdown' },
+  { id: 'media', label: '媒体' },
+]
+const MSG_TYPE_HINT = {
+  auto: '按全局 Markdown 开关自动选择渲染方式',
+  markdown: '按 Markdown 渲染（支持标题、按钮、视频标记）',
+  media: '以媒体链发送图片 / 视频（不渲染 Markdown 文本）',
+}
 
 const templates = ref([])
 const selectedId = ref('')
-// 当前选中模板对象（供 D 区属性面板）
-const selectedTemplate = computed(() => templates.value.find((t) => t.id === selectedId.value) || null)
-// 表单内联错误（D 区展示：保存/删除失败等）
 const formError = ref('')
-// 点击积木区添加请求（{seq,type,label}，驱动 B 区插入卡片）
-const addRequest = ref(null)
-// 按住保存导出请求（自增，驱动 B 区导出当前布局；内部调试，无用户提示）
-const exportSignal = ref(0)
-// 选中卡（点击卡选中 → D 区同步行约束区）：{id, info:{label,share,self,max,rowCount,isVideo,videoWarn}}
-const selInfo = ref(null)
-function onSelectCard(payload) {
-  selInfo.value = payload
+const saving = ref(false)
+const savedAt = ref('')
+const deleteArmed = ref(false)
+const paletteCat = ref('all')
+const previewSample = ref(true)
+
+let saveTimer = null
+let armTimer = null
+let pendingSave = false
+let pendingOpts = null
+
+const selectedTemplate = computed(() => templates.value.find(t => t.id === selectedId.value) || null)
+const blocks = computed(() => (selectedTemplate.value && selectedTemplate.value.blocks) || [])
+const currentIssues = computed(() => (selectedTemplate.value ? validateTemplate(selectedTemplate.value) : []))
+const paletteItems = computed(() => (
+  paletteCat.value === 'all' ? PALETTE : PALETTE.filter(p => p.cat === paletteCat.value)
+))
+const msgTypeHint = computed(() => MSG_TYPE_HINT[(selectedTemplate.value && selectedTemplate.value.msg_type) || 'auto'])
+const saveState = computed(() => {
+  if (saving.value) return '保存中…'
+  if (savedAt.value) return '已保存 ' + savedAt.value
+  return '修改后自动保存'
+})
+
+function msgTypeLabel(mt) {
+  const m = MSG_TYPES.find(x => x.id === (mt || 'auto'))
+  return m ? m.label : (mt || '自动')
 }
 
-// 尽力持久化（templates/set 全量替换）；返回是否成功（失败不抛，调用方内联提示）
-async function persist() {
-  try {
-    const res = await apiPostBody('templates/set', { templates: JSON.parse(JSON.stringify(templates.value)) })
-    // 返回后端 detail：失败时透传具体原因（如视频块只能在首位/末位），避免泛化提示
-    return { ok: !!(res && res.ok !== false), detail: (res && res.detail) || '' }
-  } catch (_) {
-    return { ok: false, detail: '' }
+// 仅顺序约束（不含字段必填校验），用于移动 / 拖拽 / 切换类型的即时拦截
+function orderOnlyIssues(list) {
+  const out = []
+  const vids = list.map((b, i) => (isVideoKind(b.kind) ? i : -1)).filter(i => i >= 0)
+  if (vids.length > 1) out.push('视频积木最多 1 个')
+  if (vids.length === 1 && vids[0] !== 0 && vids[0] !== list.length - 1) out.push('视频积木只能在第一位或最后一位')
+  const btns = list.map((b, i) => (isButtonKind(b.kind) ? i : -1)).filter(i => i >= 0)
+  if (btns.length > 5) out.push('按钮最多 5 个')
+  if (btns.length) {
+    const first = btns[0]
+    if (list.slice(first).some(b => !isButtonKind(b.kind))) out.push('按钮必须位于所有其他积木之后')
   }
+  return out
 }
 
-// 加载模板列表（离线预览/后端不可用 → 空列表，A 区仍可本地新建）
+// ---- 加载与保存 ----
 async function loadTemplates() {
   try {
     const d = await apiGet('templates/get')
-    templates.value = d && d.ok && Array.isArray(d.templates) ? d.templates : []
+    templates.value = d && d.ok && Array.isArray(d.templates) ? normalizeTemplates(d.templates) : []
   } catch (_) {
     templates.value = []
   }
-  if (templates.value.length && !selectedId.value) {
-    selectedId.value = templates.value[0].id
+  if (templates.value.length) {
+    if (!selectedId.value || !templates.value.some(t => t.id === selectedId.value)) {
+      selectedId.value = templates.value[0].id
+    }
+  } else {
+    selectedId.value = ''
   }
 }
 
+function allIssues() {
+  const out = []
+  templates.value.forEach((t) => {
+    validateTemplate(t).forEach(e => out.push(`${t.name || '未命名'}：${e}`))
+  })
+  return out
+}
+
+async function persist({ silent = true } = {}) {
+  if (saving.value) {
+    pendingSave = true
+    pendingOpts = { silent }
+    return false
+  }
+  const errs = allIssues()
+  if (errs.length) {
+    formError.value = errs[0]
+    if (!silent) toast(errs[0])
+    return false
+  }
+  const payload = JSON.parse(JSON.stringify(templates.value))
+  payload.forEach(t => applyOrder(t.blocks))
+  templates.value.forEach(t => applyOrder(t.blocks))
+  saving.value = true
+  try {
+    const res = await apiPostBody('templates/set', { templates: payload })
+    if (res && res.ok !== false) {
+      savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      formError.value = ''
+      if (!silent) toast((res && res.detail) || '已保存')
+      return true
+    }
+    formError.value = (res && res.detail) || '保存失败，请重试'
+    if (!silent) toast(formError.value)
+    return false
+  } catch (e) {
+    formError.value = '保存失败：' + (e && e.message ? e.message : e)
+    return false
+  } finally {
+    saving.value = false
+    if (pendingSave) {
+      const opts = pendingOpts || { silent: true }
+      pendingSave = false
+      pendingOpts = null
+      persist(opts)
+    }
+  }
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    saveTimer = null
+    const errs = allIssues()
+    if (errs.length) {
+      formError.value = errs[0]
+      return
+    }
+    persist({ silent: true })
+  }, 600)
+}
+
+function onEdit() {
+  formError.value = ''
+  scheduleSave()
+}
+
+async function saveNow() {
+  clearTimeout(saveTimer)
+  saveTimer = null
+  await persist({ silent: false })
+}
+
+// ---- 模板操作 ----
 function selectTemplate(t) {
   selectedId.value = t.id
 }
 
-// 添加空白模板：本地加入列表 + 尽力持久化（templates/set 全量替换；离线失败静默，本地仍生效）
-async function createTemplate() {
+function createTemplate() {
   const id = 'tpl_' + Date.now() + Math.random().toString(36).slice(2, 6)
-  const tpl = {
+  const t = {
     id,
-    name: '空白模板 ' + (templates.value.length + 1),
+    name: '模板 ' + (templates.value.length + 1),
     blocks: [],
     layout: {},
     for_media: false,
     msg_type: 'auto',
   }
-  templates.value.push(tpl)
+  templates.value.push(t)
   selectedId.value = id
-  await persist()
+  deleteArmed.value = false
+  formError.value = ''
+  persist({ silent: true })
+  return t
 }
 
-// 保存模板属性（名字/类型）；失败内联提示
-async function saveTemplate({ name, msg_type }) {
-  const t = templates.value.find((x) => x.id === selectedId.value)
-  if (!t) return
-  if (!String(name || '').trim()) {
-    formError.value = '模板名称不能为空'
+function ensureTemplate() {
+  if (selectedTemplate.value) return true
+  if (!templates.value.length) {
+    createTemplate()
+    return !!selectedTemplate.value
+  }
+  selectedId.value = templates.value[0].id
+  return !!selectedTemplate.value
+}
+
+function setMsgType(m) {
+  if (!selectedTemplate.value) return
+  selectedTemplate.value.msg_type = m
+  onEdit()
+}
+
+function onDeleteClick() {
+  if (!deleteArmed.value) {
+    deleteArmed.value = true
+    clearTimeout(armTimer)
+    armTimer = setTimeout(() => { deleteArmed.value = false }, 3000)
     return
   }
-  formError.value = ''
-  t.name = String(name || '').trim()
-  t.msg_type = msg_type
-  const r = await persist()
-  if (!r.ok) formError.value = r.detail || '保存失败，请重试'
+  deleteArmed.value = false
+  clearTimeout(armTimer)
+  deleteTemplate()
 }
 
-// 删除当前模板：父层维护列表（二次确认由 D 区按钮状态完成）；失败内联提示
 async function deleteTemplate() {
-  const idx = templates.value.findIndex((x) => x.id === selectedId.value)
+  const idx = templates.value.findIndex(x => x.id === selectedId.value)
   if (idx < 0) return
-  formError.value = ''
   templates.value.splice(idx, 1)
-  selectedId.value = (templates.value[0] && templates.value[0].id) || ''
-  const r = await persist()
-  if (!r.ok) formError.value = r.detail || '删除失败，请重试'
+  const next = templates.value[idx] || templates.value[idx - 1] || null
+  selectedId.value = next ? next.id : ''
+  formError.value = ''
+  clearTimeout(saveTimer)
+  await persist({ silent: true })
 }
 
-// 预览：右下角按钮回调（聊天气泡真实渲染，与转发同源 renderBlocks）
-const previewBlocks = ref(null)
-function onPreview(cards) {
-  previewBlocks.value = JSON.parse(JSON.stringify(cards))
-}
-function closePreview() { previewBlocks.value = null }
-// 气泡内容：模拟上下文（与主线 PhonePreview 一致）；空数组显示「暂无积木」
-const previewCtx = {
-  source: '抖音', peer_name: '阿明', time: '14:32',
-  title: '示例标题', desc: '示例描述',
-  link: 'https://example.com', image_url: 'https://example.com/cover.jpg',
-  video_url: 'https://example.com/video.mp4',
-}
-const previewHtml = computed(() => {
-  if (!previewBlocks.value) return ''
-  if (!Array.isArray(previewBlocks.value) || !previewBlocks.value.length) {
-    return '<span class="pv-empty">暂无积木</span>'
+// ---- 积木操作 ----
+function insertionIndex(b) {
+  const list = blocks.value
+  const firstBtn = list.findIndex(x => isButtonKind(x.kind))
+  // 视频只能位于首位或末位：末尾已有按钮时只能插到首位，否则追加到末尾
+  if (isVideoKind(b.kind)) return firstBtn >= 0 ? 0 : list.length
+  let idx = list.length
+  if (!isButtonKind(b.kind)) {
+    if (firstBtn >= 0) idx = firstBtn
+    const vi = list.findIndex(x => isVideoKind(x.kind))
+    if (vi >= 0 && vi === list.length - 1 && list.length > 1 && idx > vi) idx = vi
   }
-  return renderPreview(previewBlocks.value, previewCtx)
-})
-
-// 按住保存导出：转发触发给 B 区（B 区持有卡片布局与格宽，计算导出）
-function requestExport() { exportSignal.value++ }
-
-// B 区算好行结构后：组装完整 JSON（含模板元数据）并触发下载（内部调试，无 toast）
-function handleExport(payload) {
-  const t = selectedTemplate.value
-  const json = {
-    name: (t && t.name) || '未命名模板',
-    msg_type: (t && t.msg_type) || 'auto',
-    cell_w: payload.cell_w,
-    cell_h: payload.cell_h,
-    exported_at: new Date().toISOString(),
-    row_count: payload.row_count,
-    rows: payload.rows,
-  }
-  console.log('[模板导出]', json)
-  downloadJson(json, json.name + '.json')
+  return idx
 }
 
-// 触发浏览器下载（生成 Blob + 临时 <a> 点击）
+function paletteDisabled(p) {
+  if (!selectedTemplate.value) return false
+  if (isVideoKind(p.kind)) return blocks.value.some(x => isVideoKind(x.kind))
+  if (isButtonKind(p.kind)) return blocks.value.filter(x => isButtonKind(x.kind)).length >= 5
+  return false
+}
+
+function addBlock(p) {
+  if (!ensureTemplate()) return
+  const b = normalizeBlock({ id: genBlockId(), kind: p.kind, ...(p.defaults || {}) })
+  if (isVideoKind(b.kind) && blocks.value.some(x => isVideoKind(x.kind))) {
+    toast('视频积木最多 1 个')
+    return
+  }
+  if (isButtonKind(b.kind) && blocks.value.filter(x => isButtonKind(x.kind)).length >= 5) {
+    toast('按钮最多 5 个')
+    return
+  }
+  const idx = insertionIndex(b)
+  blocks.value.splice(idx, 0, b)
+  applyOrder(blocks.value)
+  onEdit()
+  nextTick(() => {
+    const el = document.getElementById('ce-b-' + b.id)
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  })
+}
+
+function removeBlock(i) {
+  blocks.value.splice(i, 1)
+  applyOrder(blocks.value)
+  onEdit()
+}
+
+function moveBlock(i, d) {
+  const j = i + d
+  if (j < 0 || j >= blocks.value.length) return
+  const trial = blocks.value.slice()
+  const tmp = trial[i]
+  trial[i] = trial[j]
+  trial[j] = tmp
+  const issues = orderOnlyIssues(trial)
+  if (issues.length) { toast(issues[0]); return }
+  blocks.value.splice(0, blocks.value.length, ...trial)
+  applyOrder(blocks.value)
+  onEdit()
+}
+
+function duplicateBlock(i) {
+  const src = blocks.value[i]
+  if (!src) return
+  const copy = JSON.parse(JSON.stringify(src))
+  copy.id = genBlockId()
+  if (isVideoKind(copy.kind)) { toast('视频积木最多 1 个'); return }
+  let trial
+  if (isButtonKind(copy.kind)) {
+    trial = [...blocks.value, copy]
+  } else {
+    trial = blocks.value.slice()
+    trial.splice(i + 1, 0, copy)
+  }
+  const issues = orderOnlyIssues(trial)
+  if (issues.length) { toast(issues[0]); return }
+  blocks.value.splice(0, blocks.value.length, ...trial)
+  applyOrder(blocks.value)
+  onEdit()
+}
+
+function changeKind(i, kind) {
+  const b = blocks.value[i]
+  if (!b || b.kind === kind) return
+  const info = kindInfo(kind)
+  const next = { ...b, kind, type: info.type }
+  if (isButtonKind(kind)) {
+    if (next.style == null) next.style = 'primary'
+    if (next.label == null) next.label = ''
+    if (next.url == null) next.url = ''
+  }
+  if (kind === 'gap' && (next.value == null || next.value === '')) next.value = 16
+  const trial = blocks.value.slice()
+  trial[i] = next
+  const issues = orderOnlyIssues(trial)
+  if (issues.length) { toast(issues[0]); return }
+  blocks.value[i] = next
+  applyOrder(blocks.value)
+  onEdit()
+}
+
+function setNum(b, key, e) {
+  b[key] = Number(e.target.value) || 0
+  onEdit()
+}
+
+// ---- 拖拽排序 ----
+const dragFrom = ref(-1)
+const dragOver = ref(-1)
+
+function onDragStart(i, e) {
+  dragFrom.value = i
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', String(i))
+  }
+}
+function onDragOver(i) {
+  if (dragFrom.value < 0 || dragFrom.value === i) return
+  dragOver.value = i
+}
+function onDragLeave(i) {
+  if (dragOver.value === i) dragOver.value = -1
+}
+function onDragEnd() {
+  dragFrom.value = -1
+  dragOver.value = -1
+}
+function onDrop(i) {
+  const from = dragFrom.value
+  onDragEnd()
+  if (from < 0 || from === i) return
+  const trial = blocks.value.slice()
+  const moved = trial.splice(from, 1)[0]
+  trial.splice(i, 0, moved)
+  const issues = orderOnlyIssues(trial)
+  if (issues.length) { toast(issues[0]); return }
+  blocks.value.splice(0, blocks.value.length, ...trial)
+  applyOrder(blocks.value)
+  onEdit()
+}
+
+// ---- 导出 ----
 function downloadJson(obj, filename) {
   const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
@@ -151,180 +379,485 @@ function downloadJson(obj, filename) {
   URL.revokeObjectURL(url)
 }
 
-// 点击积木区添加：确保有选中模板（无则建空白并选中），通知 B 区插入
-function addBlock({ type, kind, label, url }) {
-  if (!selectedTemplate.value) {
-    if (!templates.value.length) {
-      // 无任何模板：本地新建空白模板并选中（createTemplate 同步设置 selectedId）
-      createTemplate()
-    }
-    if (!selectedTemplate.value && templates.value.length) {
-      selectedId.value = templates.value[0].id
-    }
-  }
-  if (!selectedTemplate.value) return
-  addRequest.value = { seq: Date.now() + Math.random(), type, kind, label, ...(url ? { url } : {}) }
-}
-
-// B 区卡片布局变化（拖放落位/添加）：同步到选中模板 blocks 并持久化
-async function onCardsChange(list) {
+function exportTemplate() {
   const t = selectedTemplate.value
   if (!t) return
-  t.blocks = list
-  await persist()
+  const json = {
+    name: t.name || '未命名模板',
+    msg_type: t.msg_type || 'auto',
+    exported_at: new Date().toISOString(),
+    blocks: JSON.parse(JSON.stringify(t.blocks)).map((b, i) => ({ ...b, row_index: i, x_cell: 0, width_cells: 1 })),
+  }
+  downloadJson(json, (t.name || 'template') + '.json')
+  toast('已导出模板 JSON')
 }
 
+// ---- 实时预览 ----
+const SAMPLE_IMG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='160'%3E%3Crect width='100%25' height='100%25' fill='%230891b2'/%3E%3Ctext x='50%25' y='50%25' fill='%23ffffff' font-size='20' font-family='sans-serif' text-anchor='middle' dominant-baseline='middle'%3ECOVER%3C/text%3E%3C/svg%3E"
+const SAMPLE_CTX = {
+  source: '抖音', peer_name: '阿明', time: '14:32',
+  title: '示例标题', desc: '示例描述',
+  link: 'https://example.com/video/1', image_url: SAMPLE_IMG,
+  video_url: 'https://example.com/video.mp4',
+}
+const previewCtx = computed(() => (previewSample.value ? SAMPLE_CTX : {}))
+
+const previewSegments = computed(() => {
+  const list = blocks.value
+  if (!list.length) return []
+  const ctx = previewCtx.value
+  const vi = list.findIndex(b => isVideoKind(b.kind))
+  if (vi < 0) return [{ type: 'md', html: renderPreview(list, ctx) }]
+  const others = list.filter((_, i) => i !== vi)
+  const mdHtml = others.length ? renderPreview(others, ctx) : ''
+  const videoSeg = { type: 'video', text: '▶ ' + (list[vi].label || '视频') }
+  const segs = []
+  if (vi === 0) {
+    segs.push(videoSeg)
+    if (mdHtml) segs.push({ type: 'md', html: mdHtml })
+  } else {
+    if (mdHtml) segs.push({ type: 'md', html: mdHtml })
+    segs.push(videoSeg)
+  }
+  return segs
+})
+
+watch(selectedId, () => {
+  deleteArmed.value = false
+  formError.value = ''
+})
+
 onMounted(loadTemplates)
+onBeforeUnmount(() => {
+  clearTimeout(saveTimer)
+  clearTimeout(armTimer)
+})
 </script>
 
 <template>
-  <div class="cards-test-page">
-    <div class="test-layout">
-      <TestRegionA
-        class="region-a"
-        :templates="templates"
-        :selected-id="selectedId"
-        @select="selectTemplate"
-        @create="createTemplate"
-      />
-      <TestRegionB
-        class="region-b"
-        :cards="selectedTemplate ? (selectedTemplate.blocks || []) : null"
-        :template-id="selectedId"
-        :add-request="addRequest"
-        :export-signal="exportSignal"
-        :sel-id="selInfo ? selInfo.id : ''"
-        @preview="onPreview"
-        @change="onCardsChange"
-        @export="handleExport"
-        @select-card="onSelectCard"
-      />
-      <TestRegionD
-        class="region-d"
-        :selected="selectedTemplate"
-        :form-error="formError"
-        @save="saveTemplate"
-        @delete="deleteTemplate"
-        @export="requestExport"
-      />
-      <TestRegionC class="region-c" @add="addBlock" />
-    </div>
-
-    <!-- 预览弹层：聊天气泡（与转发同源 renderPreview） -->
-    <div v-if="previewBlocks" class="preview-mask" @click.self="closePreview">
-      <div class="preview-panel">
-        <div class="pv-head">
-          <span>预览</span>
-          <button class="pv-close" @click="closePreview">关闭</button>
+  <div class="ce-page">
+    <div class="ce-grid">
+      <!-- 左：模板列表 -->
+      <aside class="ce-col ce-tpls panel">
+        <div class="ce-col-head">
+          <h2>模板</h2>
+          <button class="mini primary" type="button" @click="createTemplate">+ 新建</button>
         </div>
-        <div class="pv-chat">
-          <div class="pv-time">14:32</div>
-          <div class="pv-msg">
-            <div class="pv-avatar">群</div>
-            <div class="pv-main">
-              <div class="pv-name">接收群</div>
-              <div class="pv-bubble" v-html="previewHtml"></div>
+        <div class="ce-tpl-list">
+          <button
+            v-for="t in templates"
+            :key="t.id"
+            type="button"
+            class="ce-tpl"
+            :class="{ active: t.id === selectedId }"
+            @click="selectTemplate(t)"
+          >
+            <span class="ce-tpl-name">{{ t.name || '未命名' }}</span>
+            <span class="ce-tpl-meta">
+              <span class="badge" :class="'mt-' + (t.msg_type || 'auto')">{{ msgTypeLabel(t.msg_type) }}</span>
+              <span class="muted">{{ (t.blocks || []).length }} 块</span>
+            </span>
+          </button>
+          <div v-if="!templates.length" class="empty">暂无模板，点击「+ 新建」</div>
+        </div>
+        <div class="ce-tpl-foot muted">共 {{ templates.length }} 个模板</div>
+      </aside>
+
+      <!-- 中：积木列表 + 积木库 -->
+      <section class="ce-col ce-main">
+        <template v-if="selectedTemplate">
+          <div class="ce-main-head panel">
+            <div class="ce-title">
+              <strong>{{ selectedTemplate.name || '未命名模板' }}</strong>
+              <span class="badge" :class="'mt-' + (selectedTemplate.msg_type || 'auto')">{{ msgTypeLabel(selectedTemplate.msg_type) }}</span>
+              <span class="muted">{{ blocks.length }} 个积木</span>
+            </div>
+            <div class="ce-head-actions">
+              <span class="muted ce-save-state">{{ saveState }}</span>
+              <button class="mini" type="button" @click="exportTemplate">导出 JSON</button>
             </div>
           </div>
+
+          <div v-if="currentIssues.length" class="inline-alert ce-issues">
+            <strong>当前模板有待修复的问题</strong>
+            <ul>
+              <li v-for="(e, i) in currentIssues" :key="i">{{ e }}</li>
+            </ul>
+          </div>
+
+          <div class="ce-blocks panel">
+            <div v-if="!blocks.length" class="empty ce-empty">
+              还没有积木。从下方「积木库」点击添加，或先添加一个文本积木。
+            </div>
+            <div
+              v-for="(b, i) in blocks"
+              :key="b.id"
+              :id="'ce-b-' + b.id"
+              class="ce-block"
+              :class="{
+                dragging: dragFrom === i,
+                dragover: dragOver === i,
+                invalid: !!validateBlockLocal(b),
+              }"
+              @dragover.prevent="onDragOver(i)"
+              @dragleave="onDragLeave(i)"
+              @drop.prevent="onDrop(i)"
+            >
+              <span
+                class="ce-grip"
+                draggable="true"
+                title="拖动排序"
+                @dragstart="onDragStart(i, $event)"
+                @dragend="onDragEnd"
+              >⋮⋮</span>
+              <span class="ce-index">{{ i + 1 }}</span>
+              <span class="ce-kind-badge" :class="'kg-' + kindInfo(b.kind).group">{{ kindInfo(b.kind).label }}</span>
+
+              <div class="ce-fields">
+                <label v-for="f in kindInfo(b.kind).fields" :key="f.key" class="ce-field">
+                  <span class="ce-field-label">{{ f.label }}</span>
+                  <select v-if="f.type === 'select'" v-model="b[f.key]" @change="onEdit">
+                    <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                  <input
+                    v-else-if="f.type === 'number'"
+                    type="number"
+                    min="0"
+                    :value="b[f.key]"
+                    :placeholder="f.ph || ''"
+                    @input="setNum(b, f.key, $event)"
+                  />
+                  <input
+                    v-else
+                    type="text"
+                    v-model="b[f.key]"
+                    :placeholder="f.ph || ''"
+                    @input="onEdit"
+                  />
+                </label>
+                <div v-if="!kindInfo(b.kind).fields.length" class="ce-nofield muted">无内容属性</div>
+                <div v-if="validateBlockLocal(b)" class="ce-block-err">{{ validateBlockLocal(b) }}</div>
+              </div>
+
+              <select
+                class="ce-kind-select"
+                :value="b.kind"
+                title="切换积木类型"
+                @change="changeKind(i, $event.target.value)"
+              >
+                <option v-for="k in KIND_ORDER" :key="k" :value="k">{{ KIND_INFO[k].label }}</option>
+              </select>
+
+              <div class="ce-row-actions">
+                <button class="mini ghost" type="button" title="上移" :disabled="i === 0" @click="moveBlock(i, -1)">↑</button>
+                <button class="mini ghost" type="button" title="下移" :disabled="i === blocks.length - 1" @click="moveBlock(i, 1)">↓</button>
+                <button class="mini ghost" type="button" title="复制" @click="duplicateBlock(i)">复制</button>
+                <button class="mini danger" type="button" title="删除" @click="removeBlock(i)">删除</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ce-palette panel">
+            <div class="ce-palette-head">
+              <h2>积木库</h2>
+              <div class="segmented wrap">
+                <button
+                  v-for="c in PALETTE_CATS"
+                  :key="c.id"
+                  type="button"
+                  :class="{ on: paletteCat === c.id }"
+                  @click="paletteCat = c.id"
+                >{{ c.label }}</button>
+              </div>
+            </div>
+            <div class="ce-palette-grid">
+              <button
+                v-for="p in paletteItems"
+                :key="p.id"
+                type="button"
+                class="ce-palette-item"
+                :class="'kg-' + kindInfo(p.kind).group"
+                :disabled="paletteDisabled(p)"
+                :title="paletteDisabled(p) ? (isVideoKind(p.kind) ? '视频积木最多 1 个' : '按钮最多 5 个') : '点击添加'"
+                @click="addBlock(p)"
+              >
+                <span class="ce-palette-name">{{ p.label }}</span>
+                <span class="ce-palette-type">{{ kindInfo(p.kind).label }}</span>
+              </button>
+            </div>
+            <div class="ce-palette-hint muted">点击添加到列表末尾（自动遵守视频首/末位、按钮置底最多 5 个的规则）</div>
+          </div>
+        </template>
+
+        <div v-else class="panel empty ce-no-tpl">
+          暂无模板。点击左侧「+ 新建」创建一个模板开始编辑。
         </div>
-      </div>
+      </section>
+
+      <!-- 右：模板属性 + 实时预览 -->
+      <aside class="ce-col ce-side">
+        <div class="panel ce-props">
+          <div class="panel-head">
+            <div class="panel-title"><span class="panel-dot"></span><h2>模板属性</h2></div>
+          </div>
+          <template v-if="selectedTemplate">
+            <div class="ce-prop">
+              <label>模板名称</label>
+              <input type="text" v-model="selectedTemplate.name" placeholder="模板名称" @input="onEdit" />
+            </div>
+            <div class="ce-prop">
+              <label>渲染方式</label>
+              <div class="segmented">
+                <button
+                  v-for="m in MSG_TYPES"
+                  :key="m.id"
+                  type="button"
+                  :class="{ on: selectedTemplate.msg_type === m.id }"
+                  @click="setMsgType(m.id)"
+                >{{ m.label }}</button>
+              </div>
+              <small class="muted">{{ msgTypeHint }}</small>
+            </div>
+            <div class="ce-prop-row">
+              <button class="primary" type="button" @click="saveNow">保存模板</button>
+              <button class="danger" type="button" @click="onDeleteClick">{{ deleteArmed ? '再次点击确认删除' : '删除模板' }}</button>
+            </div>
+            <div v-if="formError" class="inline-alert ce-formerr">{{ formError }}</div>
+            <div v-if="savedAt" class="muted ce-saved">最近保存：{{ savedAt }}</div>
+          </template>
+          <div v-else class="empty">未选择模板</div>
+        </div>
+
+        <div class="panel ce-preview">
+          <div class="panel-head">
+            <div class="panel-title"><span class="panel-dot"></span><h2>实时预览</h2></div>
+            <div class="segmented">
+              <button type="button" :class="{ on: previewSample }" @click="previewSample = true">示例值</button>
+              <button type="button" :class="{ on: !previewSample }" @click="previewSample = false">占位符</button>
+            </div>
+          </div>
+          <div class="ce-chat">
+            <div v-if="!blocks.length" class="empty">暂无积木</div>
+            <template v-else>
+              <div class="ce-chat-time">14:32</div>
+              <div class="ce-chat-msg">
+                <div class="ce-chat-avatar">群</div>
+                <div class="ce-chat-main">
+                  <div class="ce-chat-name">接收群</div>
+                  <template v-for="(seg, si) in previewSegments" :key="si">
+                    <div v-if="seg.type === 'video'" class="ce-chat-bubble video">{{ seg.text }}</div>
+                    <div v-else class="ce-chat-bubble" v-html="seg.html"></div>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </aside>
     </div>
   </div>
 </template>
 
 <style scoped>
-.cards-test-page {
-  width: 100%;
-  height: calc(100vh - 96px);
-  min-height: 520px;
-  box-sizing: border-box;
-  padding: 0;
-}
-/* 封闭外框：A 左贯穿全高；B/D 上排并排；C 下排横跨 B+D 宽 */
-.test-layout {
+.ce-page { width: 100%; }
+.ce-grid {
   display: grid;
-  grid-template-columns: minmax(96px, 1fr) minmax(0, 3.5fr) minmax(88px, 1.3fr);
-  grid-template-rows: minmax(0, 3fr) minmax(96px, 1fr);
-  gap: 8px;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  box-sizing: border-box;
+  grid-template-columns: 220px minmax(0, 1fr) 340px;
+  gap: 14px;
+  align-items: start;
 }
-/* 网格定位（作用于子组件根节点）：A 列1 全高；B 列2 上排；D 列3 上排；C 列2-3 下排 */
-.region-a { grid-column: 1; grid-row: 1 / 3; }
-.region-b { grid-column: 2; grid-row: 1; }
-.region-d { grid-column: 3; grid-row: 1; }
-.region-c { grid-column: 2 / 4; grid-row: 2; }
+.ce-col { min-width: 0; }
+.ce-main { display: flex; flex-direction: column; gap: 12px; }
+.ce-side { display: flex; flex-direction: column; gap: 14px; }
 
-/* 预览弹层：聊天气泡（与转发同源） */
-.preview-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(16, 24, 40, 0.45);
-  display: grid;
-  place-items: center;
-  z-index: 50;
-}
-.preview-panel {
-  width: 380px;
-  max-width: 92vw;
-  max-height: 80vh;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  box-shadow: 0 12px 40px rgba(16, 24, 40, 0.25);
+/* ---- 模板列表 ---- */
+.ce-tpls {
+  position: sticky;
+  top: 76px;
+  max-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  padding: 12px;
 }
-.pv-head {
+.ce-col-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.ce-tpl-list { display: flex; flex-direction: column; gap: 6px; overflow: auto; min-height: 0; flex: 1; }
+.ce-tpl {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  cursor: pointer;
+}
+.ce-tpl:hover { border-color: var(--accent); color: var(--text); }
+.ce-tpl.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent) inset; }
+.ce-tpl-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ce-tpl-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.ce-tpl-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+
+/* 渲染方式徽标 */
+.badge.mt-auto { color: #3b82f6; border-color: rgba(59, 130, 246, .35); background: rgba(59, 130, 246, .1); }
+.badge.mt-markdown { color: #059669; border-color: rgba(5, 150, 105, .35); background: rgba(5, 150, 105, .1); }
+.badge.mt-media { color: #8b5cf6; border-color: rgba(139, 92, 246, .35); background: rgba(139, 92, 246, .1); }
+
+/* ---- 中部标题 / 提示 ---- */
+.ce-main-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  font-size: 13px;
-  font-weight: 600;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
 }
-.pv-close {
+.ce-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.ce-title strong { font-size: 14px; }
+.ce-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ce-issues { display: block; }
+.ce-issues ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; }
+
+/* ---- 积木列表 ---- */
+.ce-blocks { padding: 12px; }
+.ce-empty { padding: 26px 0; }
+.ce-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 10px 10px 8px;
+  margin-bottom: 8px;
   border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text);
-  border-radius: 7px;
-  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  transition: border-color .12s, box-shadow .12s, opacity .12s;
+}
+.ce-block:last-child { margin-bottom: 0; }
+.ce-block.dragging { opacity: .45; }
+.ce-block.dragover { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.ce-block.invalid { border-left-color: var(--bad); }
+.ce-block.kg-media, .ce-palette-item.kg-media { border-left-color: #a78bfa; }
+.ce-block.kg-button, .ce-palette-item.kg-button { border-left-color: #f59e0b; }
+.ce-block.kg-decor, .ce-palette-item.kg-decor { border-left-color: #94a3b8; }
+.ce-grip {
+  flex: none;
+  width: 18px;
+  line-height: 28px;
+  text-align: center;
+  color: var(--muted);
+  cursor: grab;
+  user-select: none;
   font-size: 12px;
+  letter-spacing: -1px;
+}
+.ce-grip:active { cursor: grabbing; }
+.ce-index {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-top: 3px;
+  border-radius: 7px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  display: grid;
+  place-items: center;
+  font-family: var(--mono);
+}
+.ce-kind-badge {
+  flex: none;
+  min-width: 72px;
+  padding: 3px 8px;
+  margin-top: 2px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  white-space: nowrap;
+}
+.ce-kind-badge.kg-media { color: #8b5cf6; background: rgba(139, 92, 246, .12); border-color: rgba(139, 92, 246, .3); }
+.ce-kind-badge.kg-button { color: #d97706; background: rgba(245, 158, 11, .12); border-color: rgba(245, 158, 11, .3); }
+.ce-kind-badge.kg-decor { color: var(--muted); background: var(--card); border-color: var(--border); }
+
+.ce-fields { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: flex-end; }
+.ce-field { flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ce-field-label { font-size: 11px; color: var(--muted); }
+.ce-field input, .ce-field select { width: 100%; padding: 6px 8px; font-size: 12.5px; }
+.ce-nofield { padding: 7px 0; font-size: 12px; }
+.ce-block-err { flex: 1 1 100%; font-size: 11.5px; color: var(--bad); }
+
+.ce-kind-select { flex: none; width: 112px; padding: 6px 6px; font-size: 12px; }
+.ce-row-actions { flex: none; display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+.ce-row-actions button { padding: 3px 7px; }
+
+/* ---- 积木库 ---- */
+.ce-palette { padding: 12px; }
+.ce-palette-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.ce-palette-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.ce-palette-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-soft);
+  color: var(--text);
   cursor: pointer;
 }
-.pv-close:hover { border-color: var(--accent); color: var(--accent); }
-.pv-chat {
-  flex: 1;
-  overflow: auto;
-  padding: 14px;
+.ce-palette-item:hover:not(:disabled) { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.ce-palette-name { font-size: 12.5px; }
+.ce-palette-type { font-size: 10.5px; color: var(--muted); }
+.ce-palette-hint { margin-top: 9px; }
+
+/* ---- 右栏：属性与预览 ---- */
+.ce-props, .ce-preview { padding: 14px; }
+.ce-prop { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.ce-prop > label { font-size: 12px; color: var(--muted); }
+.ce-prop input { width: 100%; }
+.ce-prop small { line-height: 1.5; }
+.ce-prop-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.ce-prop-row button { flex: 1; min-width: 110px; }
+.ce-formerr { margin-top: 10px; }
+.ce-saved { margin-top: 8px; }
+.ce-preview .panel-head { flex-wrap: wrap; gap: 8px; }
+.ce-preview .segmented button { padding: 4px 10px; font-size: 12px; }
+
+.ce-chat {
   background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  max-height: 560px;
+  overflow: auto;
 }
-.pv-time {
-  text-align: center;
-  font-size: 11px;
-  color: var(--muted);
-  margin-bottom: 10px;
-}
-.pv-msg { display: flex; gap: 8px; }
-.pv-avatar {
+.ce-chat-time { text-align: center; font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+.ce-chat-msg { display: flex; gap: 8px; }
+.ce-chat-avatar {
   flex: none;
   width: 34px;
   height: 34px;
   border-radius: 50%;
-  background: var(--accent);
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #fff;
   display: grid;
   place-items: center;
   font-size: 12px;
   font-weight: 600;
 }
-.pv-main { min-width: 0; }
-.pv-name { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-.pv-bubble {
+.ce-chat-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.ce-chat-name { font-size: 11px; color: var(--muted); }
+.ce-chat-bubble {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -335,9 +868,19 @@ onMounted(loadTemplates)
   color: var(--text);
   word-break: break-word;
 }
-.pv-bubble img { max-width: 100%; border-radius: 6px; display: block; margin: 4px 0; }
-.pv-bubble h3 { margin: 4px 0; }
-.pv-bubble a.btn {
+.ce-chat-bubble.video {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #1f2937;
+  border-color: #1f2937;
+  color: #fff;
+  padding: 16px;
+}
+.ce-chat-bubble :deep(img) { max-width: 100%; border-radius: 6px; display: block; margin: 4px 0; }
+.ce-chat-bubble :deep(h3) { margin: 4px 0; font-size: 15px; }
+.ce-chat-bubble :deep(a) { color: var(--accent); }
+.ce-chat-bubble :deep(a.btn) {
   display: block;
   margin: 6px 0;
   padding: 8px 10px;
@@ -346,24 +889,25 @@ onMounted(loadTemplates)
   border-radius: 8px;
   text-decoration: none;
   font-size: 13px;
-  background: var(--accent);
 }
-.pv-bubble a.btn--primary { background: var(--accent); }
-.pv-bubble a.btn--default { background: #6b7280; }
-.pv-bubble a.btn--success { background: #16a34a; }
-.pv-bubble a.btn--danger  { background: #dc2626; }
-.pv-bubble .video-chip {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  background: #1f2937;
-  color: #fff;
-  border-radius: 8px;
-  padding: 14px;
-  font-size: 13px;
-  margin: 4px 0;
+.ce-chat-bubble :deep(a.btn--primary) { background: var(--accent); }
+.ce-chat-bubble :deep(a.btn--default) { background: #6b7280; }
+.ce-chat-bubble :deep(a.btn--success) { background: #16a34a; }
+.ce-chat-bubble :deep(a.btn--danger) { background: #dc2626; }
+
+.ce-no-tpl { padding: 48px 16px; }
+
+@media (max-width: 1280px) {
+  .ce-grid { grid-template-columns: 200px minmax(0, 1fr); }
+  .ce-tpls { top: 72px; }
+  .ce-side { grid-column: 1 / -1; display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start; }
 }
-.pv-bubble .vc-play { font-size: 11px; }
-.pv-bubble .pv-empty { color: var(--muted); }
+@media (max-width: 820px) {
+  .ce-grid { grid-template-columns: 1fr; }
+  .ce-tpls { position: static; max-height: 240px; }
+  .ce-side { grid-template-columns: 1fr; }
+  .ce-block { padding: 9px 8px; }
+  .ce-kind-select { width: 100%; }
+  .ce-row-actions { width: 100%; justify-content: flex-end; }
+}
 </style>

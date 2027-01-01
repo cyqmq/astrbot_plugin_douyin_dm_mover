@@ -10,8 +10,9 @@ import { store, apiGet } from '../../composables/store.js'
 import { scheduleLiveSave } from '../../composables/actions.js'
 import { toast } from '../../composables/store.js'
 
+const props = defineProps({ readonly: { type: Boolean, default: false } })
 const { getNodes, getEdges } = useVueFlow()
-const X = [0, 440, 880]
+const X = [0, 360, 880]
 const nodes = ref([])
 const edges = ref([])
 // 模板卡下拉选项：已保存模板（templates/get），供 TemplateCardNode 选择
@@ -116,6 +117,7 @@ function delTemplateCard(card) {
 
 // ---- 手动连接：来源→路由（uid 进 senders_include）/ 路由→目标（target=UMO） ----
 function onConnect(c) {
+  if (props.readonly) return
   const s = c.source || '', t = c.target || ''
   if (s.startsWith('src|') && t.startsWith('route|')) {
     const sid = s.split('|')[1]
@@ -169,6 +171,7 @@ function onConnect(c) {
   }
 }
 function onEdgesChange(changes) {
+  if (props.readonly) return
   // @edges-change 必然触发增删变化（@edges-delete 在某些环境不触发）；删除时边只剩 id，从 id 解析清路由
   const removed = (changes || []).filter(c => c.type === 'remove')
   if (!removed.length) return
@@ -224,7 +227,7 @@ function onEdgesChange(changes) {
 
 // ---- 拖拽位置持久化 ----
 function onDragStop({ node }) {
-  if (!node) return
+  if (props.readonly || !node) return
   const id = node.id || '', p = { x: Math.round(node.position.x), y: Math.round(node.position.y) }
   if (id.startsWith('src|')) {
     const src = sources.value.find(x => x.id === id.split('|')[1])
@@ -247,18 +250,18 @@ function onDragStop({ node }) {
 // ---- 节点 / 边 ----
 const posOf = id => { const n = getNodes.value.find(x => x.id === id); return n ? { x: n.position.x, y: n.position.y } : null }
 function sourceNode(s, i) {
-  const n = { id: 'src|' + s.id, type: 'source', data: { custom: true, source: s, del: delSource } }
+  const n = { id: 'src|' + s.id, type: 'source', data: { custom: true, source: s, del: delSource, readonly: props.readonly } }
   n.position = s.pos || posOf(n.id) || { x: X[0], y: i * 150 }
   return n
 }
 function routeNode(r, i) {
   const n = { id: 'route|' + i, type: 'route',
-    data: { route: r, index: i, move: moveRoute, del: delRoute, addTC: addTemplateCard } }
+    data: { route: r, index: i, move: moveRoute, del: delRoute, addTC: addTemplateCard, readonly: props.readonly } }
   n.position = r.pos || posOf(n.id) || { x: X[1], y: i * 230 }
   return n
 }
 function targetNode(t, i) {
-  const n = { id: 'tgt|' + t.id, type: 'target', data: { target: t, advanced: store.advancedTargets, update: updateTarget, del: delTarget } }
+  const n = { id: 'tgt|' + t.id, type: 'target', data: { target: t, advanced: store.advancedTargets, update: updateTarget, del: delTarget, readonly: props.readonly } }
   n.position = t.pos || posOf(n.id) || { x: X[2], y: i * 180 }
   return n
 }
@@ -269,8 +272,8 @@ function edgeTo(id, s, t, cls, data) {
 }
 function tcardNode(card, i) {
   const n = { id: 'tcard|' + card.id, type: 'template-card',
-    data: { card, templates: templateOptions.value, del: delTemplateCard } }
-  n.position = card.pos || posOf(n.id) || { x: X[1] + 260, y: 40 + i * 160 }
+    data: { card, templates: templateOptions.value, del: delTemplateCard, readonly: props.readonly } }
+  n.position = card.pos || posOf(n.id) || { x: X[1] + 240, y: 40 + i * 160 }
   return n
 }
 function buildNodes() {
@@ -332,7 +335,7 @@ watch(() => JSON.stringify(store.routes.map(r => ((r.match && r.match.types) || 
 let liveReady = false
 watch(() => JSON.stringify({ r: store.routes, c: store.customSources, t: targetList.value,
   a: store.advancedTargets, tc: store.templateCards }),
-  () => { if (liveReady) scheduleLiveSave() })
+  () => { if (liveReady && !props.readonly) scheduleLiveSave() })
 async function loadTemplateOptions() {
   try {
     const d = await apiGet('templates/get')
@@ -351,7 +354,7 @@ onMounted(() => {
 
 <template>
   <div class="vf-wrap">
-    <div class="vf-toolbar">
+    <div v-if="!readonly" class="vf-toolbar">
       <div class="bar">
         <button class="ghost" @click="addSource">+ 添加来源</button>
         <button class="ghost" @click="addRoute">+ 添加路由</button>
@@ -364,14 +367,15 @@ onMounted(() => {
       </div>
     </div>
     <div class="vf-hint">
-      <span class="muted">从连接桩拖动建立连接：来源 <strong>→</strong> 路由 <strong>→</strong> 目标；模板卡可插在路由与目标之间（该目标按模板卡渲染）。选中连线按 <kbd>Delete</kbd> 断开，拖拽节点自动保存布局。</span>
+      <span v-if="readonly" class="muted">只读总览：滚轮缩放、拖拽空白平移。连线含义：来源 <strong>→</strong> 路由 <strong>→</strong> 目标；模板卡插在路由与目标之间表示该目标按模板卡渲染。修改请切换到「路由编辑」或「来源与目标」。</span>
+      <span v-else class="muted">从连接桩拖动建立连接：来源 <strong>→</strong> 路由 <strong>→</strong> 目标；模板卡可插在路由与目标之间（该目标按模板卡渲染）。选中连线按 <kbd>Delete</kbd> 断开，拖拽节点自动保存布局。</span>
     </div>
 
-    <div class="topo tall">
+    <div class="topo tall" :class="{ 'vf-readonly': readonly }">
        <VueFlow :nodes="nodes" :edges="edges" :min-zoom="0.3" :max-zoom="1.8"
-         :default-edge-options="{ type: 'bezier' }" :nodes-connectable="true" :edges-connectable="true"
-         :nodes-draggable="true" :pan-on-drag="true" fit-view-on-init
-         :delete-key-code="['Delete', 'Backspace']" :delete-key-code-prevent-default="true"
+         :default-edge-options="{ type: 'bezier' }" :nodes-connectable="!readonly" :edges-connectable="!readonly"
+         :nodes-draggable="!readonly" :pan-on-drag="true" fit-view-on-init
+         :delete-key-code="readonly ? [] : ['Delete', 'Backspace']" :delete-key-code-prevent-default="!readonly"
          @connect="onConnect" @edges-change="onEdgesChange" @node-drag-stop="onDragStop">
         <template #node-source="p"><SourceNode :data="p.data" /></template>
         <template #node-route="p"><RouteNode :data="p.data" /></template>

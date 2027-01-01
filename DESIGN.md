@@ -2,7 +2,7 @@
 
 > 插件名：`astrbot_plugin_douyin_dm_mover`（短标识 `douyin_dm_mover`）
 > 目标平台：AstrBot（QQ 侧：NapCat / 官方 Bot 均可用）
-> 状态：**已实现，维护中；随 1.51.1 同步**
+> 状态：**已实现，维护中；随 1.52.0 同步**
 
 ---
 
@@ -674,8 +674,10 @@ class DouyinForwardPlugin(Star):
   （面包屑、登录态芯片、接收态芯片、自动刷新开关与间隔、刷新、主题切换）。窄屏（≤768px）切换为底部导航 `MobileNav`
   + 「更多」抽屉（`sheet-*`）；≤900px 栅格收为单列。全局样式不再使用无作用域的 `aside` 选择器（避免影响模板卡 `<aside class="col">`）。
 - **页面**：`OverviewTab`（Hero + 指标卡 + 搬运链路 + 最近动态）、`ReceiverTab`（连接状态、指标、连接与游标、断线补拉、
-  接收配置、接收链路日志、立即补拉）、`RoutesTab`（统计条 + `TopologyFlow`）、`MonitorTab`（记录/发信者切换、搜索、仅失败）、
-  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（保留 A/B/C/D 积木编辑）、
+  接收配置、接收链路日志、立即补拉）、`RoutesTab`（统计条 + 「路由编辑 / 来源与目标 / 拓扑总览」三种模式；表单化配置路由与目标，
+  `TopologyFlow` 以 `readonly` 只读总览展示关系）、`MonitorTab`（记录/发信者切换、搜索、仅失败）、
+  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（1.52.0 重做为线性积木列表 + 积木库 + 常驻实时预览，
+  元数据与校验在 `components/cards/kindInfo.js`；旧 A/B/C/D 组件保留为未挂载文件）、
   `PolicyTab`、`SettingsTab`（外观与高级 + 分组配置）；配置表单由 `ConfigTab` + `ConfigField` 按 schema 类型渲染
   （select/bool 开关/int/UMO/JSON/名单 chips）。
 - **状态与动作**：`composables/store.js`（全局单例 store、主题、图标、导航、接收器状态映射 `RECEIVER_STATES`）、
