@@ -42,4 +42,6 @@ extend-ignore = []
 "douyin_mover/app/pipeline.py" = ["BLE001", "S110"]
 # 测试代码：允许 assert / 宽异常捕获等测试惯用写法
 "tests/**/*.py" = ["ALL"]
+# 本地预览服务器（假数据）：处理请求出错时也返回 JSON，方便界面提示
+"ui/mock/*.py" = ["BLE001"]
 

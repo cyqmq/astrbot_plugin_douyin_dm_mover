@@ -24,7 +24,7 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q
 
-  web:
+  ui:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -34,10 +34,10 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install web dependencies
-        working-directory: web
+          cache-dependency-path: ui/package-lock.json
+      - name: Install ui dependencies
+        working-directory: ui
         run: npm ci
-      - name: Build web
-        working-directory: web
+      - name: Build ui
+        working-directory: ui
         run: npm run build

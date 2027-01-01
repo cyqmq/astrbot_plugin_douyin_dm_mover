@@ -1,7 +1,8 @@
 # 控制台 API 契约（2.0）
 
-> 前端（界面）只调用这里的接口；所有路径前缀为 `douyin_dm_mover/`。
-> 在 AstrBot 里实际地址是 `/api/plugins/extensions/douyin_dm_mover/<路径>`（GET / POST / PUT，沿用 AstrBot 控制台的登录状态）。
+> 前端（界面）只调用这里的接口；所有路径前缀为插件名 `douyin_dm_mover/`。
+> 界面页面放在 `views/status/`，在 AstrBot 控制台的插件详情页里打开；页面里通过 `window.AstrBotPluginView.apiGet('status')` / `apiPost('rules', { rules })` 调用（endpoint 不带前缀），AstrBot 转发到 `/api/v1/plugins/extensions/douyin_dm_mover/<路径>`。
+> 页面桥只支持 GET 和 POST（POST 带 JSON 请求体），所以保存规则和设置用 POST；`PUT` 作为等价写法保留，效果一样。
 > 统一返回 JSON：成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "detail": "中文说明" }`。
 > 所有面向用户的文字（`*_text`、`summary`、`detail`）都是普通中文，界面直接显示即可。
 > 接口内部出错时只返回 `{ "ok": false, "detail": "操作没有完成，请稍后再试" }`（不抛异常给 AstrBot），细节看 `logs` 接口。
@@ -62,6 +63,15 @@
 - `account/qrcode` 生成二维码后立即返回；登录在后台继续，确认后账号状态自动变为 `online` 并开始接收。
 - 需要短信验证码/账号密码时，`status.account.mfa_waiting` 为 `true`、`mfa_mobile` 是脱敏手机号；此时用 `account/login` 提交内容。
 
+### 测试发送
+
+| 方法 | 路径 | 请求体 | 返回 |
+|---|---|---|---|
+| POST | `test/send` | `{ "target": "aiocqhttp:GroupMessage:123456" }` | `{ ok, detail }`（往该 QQ 群 / 私聊发一条「这是一条来自「抖音消息搬运」的测试消息，收到说明可以正常转发。」） |
+
+- `target` 写法：`平台:GroupMessage:群号`（群聊）或 `平台:FriendMessage:QQ号`（私聊）；只填纯数字群号时用第一个可用平台。平台 id 看 `platforms` 接口。
+- 格式不对返回 `{ ok: false, detail: "目标格式不对：请填 QQ 群号，或写成「平台:群:群号」…" }`；发送失败返回 `{ ok: false, detail: "发送失败：原因" }`。
+
 ---
 
 ## 2. 规则
@@ -98,9 +108,9 @@
 - `fallback: true` 为兜底规则：仅当没有其他规则命中时使用。
 - 数组顺序即优先级。
 
-### `PUT rules`
+### `PUT rules`（或 `POST rules`，界面桥用 POST）
 
-请求体 `{ "rules": [ ... ] }`，整体替换。后端校验（id 唯一、目标合法、来源/类型取值合法）；返回 `{ ok, detail, issues: [] }`。
+请求体 `{ "rules": [ ... ] }`，整体替换。后端校验（id 唯一、目标合法、来源/类型取值合法）；返回 `{ ok, detail, issues: [] }`。校验不通过时 `ok` 为 `false`、`issues` 是中文问题列表，原规则不变。
 
 ---
 
@@ -131,7 +141,7 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 `rate_limit_per_target_per_min`、`rate_limit_global_per_min`、`dedupe_window_seconds`、`retry_max_attempts`、`retry_backoff_seconds`、`recovery_enabled`、`recovery_conversations`、`recovery_messages`、`max_message_length`、`max_media_per_batch`、`log_level`、`alert_target`。
 
-### `PUT settings`
+### `PUT settings`（或 `POST settings`，界面桥用 POST）
 
 请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`，校验不通过时返回 `{ ok: false, detail, issues: ["中文问题…"] }`。
 
@@ -254,7 +264,14 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 ## 8. 预览用假数据
 
-第 7 步（界面）之前，仓库提供一份本地假数据与 mock 接口（`web` 开发用），字段与本文档一致，便于不启动 AstrBot 预览界面。
+界面源码在 `ui/`（Vue + Vite），打包产物输出到 `views/status/`。不启动 AstrBot 也能预览：
+
+```bash
+cd ui && npm ci && npm run build
+python ui/mock/server.py          # 打开 http://127.0.0.1:8765/
+```
+
+`ui/mock/server.py` 提供打包好的页面、页面桥替身（与 AstrBot 页面桥同名的 `apiGet` / `apiPost`）和假数据接口（字段与本文档一致，全在内存里，不会发真实消息）。地址后加 `#dark`、`#editor`、`#login`、`#settings` 可直接看深色主题、规则弹窗、登录弹窗、展开的设置。
 
 ---
 

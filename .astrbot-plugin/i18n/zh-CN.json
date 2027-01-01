@@ -1,0 +1,12 @@
+{
+  "metadata": {
+    "display_name": "搬搬抖音的石",
+    "desc": "把抖音 Bot 账号收到的私信视频/分享卡片，自动搬进指定 QQ 群。"
+  },
+  "pages": {
+    "status": {
+      "title": "搬运控制台",
+      "description": "登录抖音、设置搬运规则、查看最近动态和运行日志"
+    }
+  }
+}

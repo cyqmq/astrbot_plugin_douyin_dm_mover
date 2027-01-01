@@ -721,11 +721,14 @@ def test_api_registers_all_routes():
         ("douyin_dm_mover/account/reconnect", "POST"),
         ("douyin_dm_mover/rules", "GET"),
         ("douyin_dm_mover/rules", "PUT"),
+        ("douyin_dm_mover/rules", "POST"),
         ("douyin_dm_mover/settings", "GET"),
         ("douyin_dm_mover/settings", "PUT"),
+        ("douyin_dm_mover/settings", "POST"),
         ("douyin_dm_mover/activity", "GET"),
         ("douyin_dm_mover/logs", "GET"),
         ("douyin_dm_mover/recovery/run", "POST"),
+        ("douyin_dm_mover/test/send", "POST"),
         ("douyin_dm_mover/friends", "GET"),
         ("douyin_dm_mover/groups", "GET"),
         ("douyin_dm_mover/platforms", "GET"),
@@ -812,6 +815,45 @@ def test_api_put_rules_and_settings_with_body(make_service, web):
     bad3 = asyncio.run(ctx.routes[("douyin_dm_mover/settings", "PUT")]())
     assert bad3["ok"] is False and bad3["issues"]
     assert svc.settings()["settings"]["dedupe_window_seconds"] == 120
+
+
+def test_api_post_aliases_for_rules_and_settings(make_service, web):
+    """AstrBot 插件页面的页面桥只支持 GET/POST：保存规则和设置必须能用 POST。"""
+    svc = make_service()
+    ctx = _ApiContext()
+    api_module.register_api(ctx, svc)
+
+    web.install(body={"rules": [route_dict(rid="p1", name="桥保存的规则")]})
+    saved = asyncio.run(ctx.routes[("douyin_dm_mover/rules", "POST")]())
+    assert saved["ok"] is True and saved["issues"] == []
+    assert [r["id"] for r in svc.rules()["rules"]] == ["p1"]
+    assert ctx.routes[("douyin_dm_mover/rules", "POST")] is ctx.routes[("douyin_dm_mover/rules", "PUT")]
+
+    web.install(body={"settings": {"max_message_length": 321}})
+    ok = asyncio.run(ctx.routes[("douyin_dm_mover/settings", "POST")]())
+    assert ok["ok"] is True
+    assert svc.settings()["settings"]["max_message_length"] == 321
+    assert ctx.routes[("douyin_dm_mover/settings", "POST")] is ctx.routes[("douyin_dm_mover/settings", "PUT")]
+
+
+def test_api_test_send_endpoint(make_service, web):
+    sink = FakeSink(list(PLATFORMS))
+    svc = make_service(sink=sink)
+    ctx = _ApiContext()
+    api_module.register_api(ctx, svc)
+
+    web.install(body={"target": "aiocqhttp:GroupMessage:123"})
+    ok = asyncio.run(ctx.routes[("douyin_dm_mover/test/send", "POST")]())
+    assert ok["ok"] is True and "测试消息已发到" in ok["detail"]
+    assert sink.sent[0][0].target_id == "123"
+
+    web.install(body={"target": ""})
+    empty = asyncio.run(ctx.routes[("douyin_dm_mover/test/send", "POST")]())
+    assert empty["ok"] is False and "请告诉我" in empty["detail"]
+
+    web.install(body={"target": "不是目标"})
+    bad = asyncio.run(ctx.routes[("douyin_dm_mover/test/send", "POST")]())
+    assert bad["ok"] is False and "格式不对" in bad["detail"]
 
 
 def test_api_account_and_recovery_and_migrate_endpoints(tmp_path, web):

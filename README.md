@@ -160,24 +160,25 @@ https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover
   停止自动重连并告警一次；重新 `/dyf login` 或更新 `douyin_cookies` 即可恢复。
 - **Web 端登录**：配置台也提供二维码展示/刷新、登录/登出、提交 MFA 与导入 www Cookie（`import_cookies`）。
 
-## Web 配置台
+## 界面（2.0，开发中）
 
-插件注册 `douyin_dm_mover/*` Web API，前端构建产物位于 `views/status/`（入口 `index.html`）。
-新版控制台（1.56.0 第二次重写）采用 5 个顶级页面 + 吸顶顶栏（品牌、胶囊导航、接收状态胶囊、主题按钮、头像按钮），
-窄屏（≤768px）改为底部固定 5 项导航；支持浅色/深色主题，界面文案均为通俗中文，不展示工程术语。主要能力：
+> 插件正在按 2.0 设计重写（新代码在 `douyin_mover/`），界面已推倒重来：不再有 5 页导航、积木模板和模板卡。
+> 界面源码在 `ui/`（Vue + Vite），打包产物输出到 `views/status/`，在 AstrBot 控制台的插件详情页里打开。
+> 下面这一节描述的是 2.0 的新界面；旧版的 5 页配置台会随旧代码一起删除。
 
-- **首页**：渐变 Hero（登录/未登录两种文案）+ 3 节点「搬运流水线」（抖音账号 → 转发规则 → QQ 目标）+ 失败提示条 + 4 格指标条 + 最近搬运 / 最近发私信的人。
-- **转发规则**：子标签「转发规则 / QQ 目标 / 抖音好友 / 抖音群聊」。规则以句意化卡片展示（「当 阿明 发来 视频卡片 → 转发到 NapCat · 群聊 · 123」），右侧抽屉编辑（名称、好友/群聊来源、消息类型、目标与模板卡、规则模板卡序列）；修改自动静默保存；目标改动同步规则引用。
-- **消息模板**：三栏（模板列表 / 积木编辑 / 手机预览）；同类卡片可左右并排拼装成一行（拖拽并排或「并排/拆开」），分类积木库含占位符与「信息行」预设；同一行文本在 QQ 拼成一行（空格分隔），同一行按钮合并为一行（每行最多 5 个）；自动校验视频首/末位、按钮置底与必填字段。
-- **记录**：子标签「搬运记录 / 最近私信 / 接收状态 / 运行日志」。搬运记录带 全部/成功/失败 计数筛选与搜索、清空；接收状态含状态横幅、4 格指标、断线补拉、接收设置、最近接收日志与「立即补拉」；运行日志按级别筛选、搜索、复制、清空。
-- **设置**：账号卡（查看账号 / 重新加载插件 / 退出登录）+ 外观与显示（主题、浮动日志、高级目标卡）+ 分组配置（消息接收 / 转发内容 / 默认目标与发送者过滤 / 限流与过滤 / 运行）+ 底部统一保存条（脏检查）；工程类配置（网关模式、登录后端、MFA 模式、设备 ID、Cookie 等）不在界面展示，但配置键与 schema 保留。
-- **账号与登录弹窗**：扫码登录 / 账号与连接；已登录时显示昵称与「已登录」，只有确实在等待短信验证码时才显示验证码输入框。
-- **调试浮窗**：`float_log_enabled` 开启后由插件页展示调试日志。
+2.0 界面是一页式的：最上面一句话说明现在好不好（账号在不在线、接收是否正常、有没有发不出去的消息），
+下面依次是累计计数、3 个常用操作（发一条测试消息 / 扫码登录 / 立即补拉漏掉的消息）、
+搬运规则（「谁的消息 → 发到哪」，可上移下移、停用、编辑、删除）、最近动态（按 收到 / 已转发 / 失败 / 补回 / 状态变化 筛选与搜索）、
+折叠的「更多设置」和「运行日志」。跟随 AstrBot 深浅主题，手机上单列也能用；规则和设置改完立即生效，不用重载插件。
 
-新增 Web API：`GET douyin_dm_mover/receiver`（接收器 + 补拉状态快照）、`POST douyin_dm_mover/recovery`（手动触发补拉）、
-`GET douyin_dm_mover/profile`（登录账号昵称）；
-`GET douyin_dm_mover/status` 在保留旧字段的同时新增 `receiver`、`receiver_protocol`、`receiver_state`、
-`receiver_connected`、`recovery`、`mfa_waiting`、`mfa_mobile`。
+接口契约见 [`docs/API-v2.md`](docs/API-v2.md)；聊天命令 `/dyf status|login|code|logout|reconnect|recover|test` 与界面并列可用。
+
+本地预览（不启动 AstrBot，假数据，不会真的发消息）：
+
+```bash
+cd ui && npm ci && npm run build
+python ui/mock/server.py          # 打开 http://127.0.0.1:8765/
+```
 
 ## 开发与测试
 
@@ -188,7 +189,7 @@ pip install pytest ruff
 pytest                      # 使用 tests/ 与 pytest.ini（pythonpath=.）
 ruff check .                # 静态检查（配置见 ruff.toml）
 python -m compileall -q dyf_core dyf_gateway main.py dyf_config.py
-cd web && npm ci && npm run build   # 前端构建，输出到 views/status
+cd ui && npm ci && npm run build    # 2.0 界面构建，输出到 views/status
 ```
 
 - **测试桩**：`tests/helpers.py` 在导入时把最小 `astrbot.*` 桩（`api` / `event` / `message_components` / `star` /
@@ -198,7 +199,7 @@ cd web && npm ci && npm run build   # 前端构建，输出到 views/status
 - **覆盖范围**：转换器分类与元数据透传、路由匹配与模板卡迁移、去重键优先级、目标归一化、模板渲染/校验、转发编排
   （多目标/模板卡/分批/全失败告警/重试配方）、缓存与重试、Frontier 协议（Frame/LZ4/ACK/游标/HTTP 编解码/补拉同步）、
   Dashboard API（`config_get`/`templates_get`/`receiver`/`recovery` 等）。
-- **CI**（`.github/workflows/ci.yml`）：`ruff check`、`compileall`、`pytest`，以及 `web/` 的 `npm ci` + `npm run build`。
+- **CI**（`.github/workflows/ci.yml`）：`ruff check`、`compileall`、`pytest`，以及 `ui/` 的 `npm ci` + `npm run build`。
 
 ## 说明与注意
 
