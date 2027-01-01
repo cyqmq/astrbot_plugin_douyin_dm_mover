@@ -1,6 +1,10 @@
-"""消息流水线（应用层胶水）：收到抖音消息 → 规则命中 → 内置排版 → 入队。
+"""消息流水线（应用层胶水）：来源事件 → 去重 → 规则命中 → 内置排版 → 入队；并记录活动、发告警。
 
-- 补拉回来的历史消息不转发（只记录，由来源层处理）；
+同时实现来源监听器的三个回调（on_message / on_status / on_recovered），来源适配器只需要
+把事件交给它；投递结果（on_delivery_result）直接绑到投递线程的 on_result 上。
+
+- 去重：消息 id 在去重窗口内出现过就跳过（补拉消息也记去重键，避免之后实时重发）；
+- 补拉回来的历史消息不转发（只记去重键；补拉报告单独记一条活动）；
 - 没有任何内容可发的消息（例如空图片）直接跳过；
 - 同一条消息 × 同一个目标只入队一次（重复命中、重复投递都被队列挡掉）；
 - 发送由投递线程（delivery.worker）完成，这里不碰网络、不阻塞。
@@ -10,20 +14,38 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Callable
+from typing import Any
 
 from ..core import format as fmt
 from ..core import policy, router
-from ..core.model import DeliveryJob, IncomingMessage, Route
+from ..core.model import (
+    ACCOUNT_STATE_TEXT,
+    MESSAGE_KIND_TEXT,
+    DeliveryJob,
+    IncomingMessage,
+    RecoveryReport,
+    Route,
+    SourceStatus,
+    TargetRef,
+)
 from ..delivery.queue import DeliveryQueue
+from .activity import ActivityLog, recovery_detail
+from .dedupe import DedupeWindow
+from .notify import dead_letter_text, needs_login_text, target_text
+
+logger = logging.getLogger("douyin_mover.pipeline")
 
 __all__ = ["Pipeline"]
 
 DEFAULT_MAX_LENGTH = 1000
+_PRUNE_EVERY = 100
 
 
 class Pipeline:
-    """一条消息 → 若干条投递任务。"""
+    """一条消息 → 若干条投递任务；同时处理来源状态、补拉报告和投递结果。"""
 
     def __init__(
         self,
@@ -31,10 +53,25 @@ class Pipeline:
         routes: list[Route] | Callable[[], list[Route]],
         *,
         max_length: int | Callable[[], int] = DEFAULT_MAX_LENGTH,
+        dedupe: DedupeWindow | None = None,
+        activity: ActivityLog | None = None,
+        notifier: Any = None,
+        platform_name: Callable[[str], str] | None = None,
+        on_enqueued: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.time,
     ):
         self._queue = queue
         self._routes = routes
         self._max_length = max_length
+        self._dedupe = dedupe
+        self._activity = activity
+        self._notifier = notifier
+        self._platform_name = platform_name
+        self._on_enqueued = on_enqueued
+        self._clock = clock
+        self._since_prune = 0
+        self._last_state = ""
+        self._last_state_error = ""
 
     def _routes_now(self) -> list[Route]:
         value = self._routes() if callable(self._routes) else self._routes
@@ -47,20 +84,181 @@ class Pipeline:
         except (TypeError, ValueError):
             return DEFAULT_MAX_LENGTH
 
+    # ------------------------------------------------------------------
+    # 来源事件
+    # ------------------------------------------------------------------
     def handle(self, msg: IncomingMessage) -> list[DeliveryJob]:
         """处理一条消息，返回本次新入队的任务（已过滤 / 无命中 / 重复时为空列表）。"""
+        now = float(self._clock())
+        if self._dedupe is not None and not self._dedupe.check_and_remember(policy.dedupe_key(msg), now):
+            if self._activity is not None:
+                self._activity.add_counter("duplicates")
+            return []
         if not policy.is_forwardable(msg):
             return []
         rendered = fmt.format_message(msg, max_length=self._max_length_now())
         if rendered is None:
             return []
+        hits = router.resolve(msg, self._routes_now())
         jobs: list[DeliveryJob] = []
-        for hit in router.resolve(msg, self._routes_now()):
+        for hit in hits:
             job = self._queue.enqueue(msg.id, hit.route.id, hit.target, [rendered])
             if job is not None:
                 jobs.append(job)
+        self._record_received(msg, hits, jobs)
+        if jobs and self._on_enqueued is not None:
+            try:
+                self._on_enqueued()
+            except Exception:
+                logger.warning("[douyin_mover] 叫醒投递线程失败", exc_info=True)
+        self._maybe_prune(now)
         return jobs
 
     def on_message(self, msg: IncomingMessage) -> None:
         """来源监听器回调入口（来源适配器的 on_message 直接绑到这里）。"""
         self.handle(msg)
+
+    def on_delivery_result(self, job: DeliveryJob, ok: bool, error: str) -> None:
+        """投递线程回调：发送成功记一条「已转发」，进死信记一条「发送失败」并告警一次。"""
+        target = self._target_text(job.target)
+        detail: dict[str, Any] = {
+            "message_id": job.message_id,
+            "route_id": job.route_id,
+            "target": policy.target_key(job.target),
+            "attempts": job.attempts,
+        }
+        if ok:
+            self._record("forwarded", True, f"消息已发到 {target}", detail)
+            return
+        detail["error"] = str(error or "")
+        self._record("failed", False, f"发送失败（{target}）：{error}", detail)
+        self._alert(dead_letter_text(job, error, platform_name=self._platform_name_of(job.target)))
+
+    def on_status(self, status: SourceStatus) -> None:
+        """来源状态变化：记一条「状态变化」；变成「需要重新登录」时告警一次。"""
+        prev = self._last_state
+        if status.state == prev and status.last_error == self._last_state_error:
+            return
+        self._last_state = status.state
+        self._last_state_error = status.last_error
+        text = ACCOUNT_STATE_TEXT.get(status.state, status.state or "未知状态")
+        who = f"「{status.nickname}」" if status.nickname else ""
+        summary = f"抖音账号{who}：{text}"
+        if status.state == "needs_login" and status.last_error:
+            summary += f"（{status.last_error}）"
+        self._record(
+            "state",
+            status.state != "needs_login",
+            summary,
+            {
+                "state": status.state,
+                "state_text": text,
+                "nickname": status.nickname,
+                "last_error": status.last_error,
+            },
+        )
+        if status.state == "needs_login" and prev != "needs_login":
+            self._alert(needs_login_text(status))
+
+    def on_recovered(self, report: RecoveryReport) -> None:
+        """断线补拉报告：只记录并分析原因（补回的消息不转发）。"""
+        self._record(
+            "recovered",
+            report.ok,
+            report.summary(),
+            recovery_detail(report),
+            ts=report.ts if report.ts else None,
+            count=max(0, int(report.recovered or 0)),
+        )
+
+    def prune(self, now: float | None = None) -> int:
+        """清理过期的去重键，返回删了几条。"""
+        if self._dedupe is None:
+            return 0
+        return self._dedupe.prune(now)
+
+    # ------------------------------------------------------------------
+    # 内部
+    # ------------------------------------------------------------------
+    def _record(
+        self,
+        kind: str,
+        ok: bool,
+        summary: str,
+        detail: dict[str, Any] | None = None,
+        *,
+        ts: float | None = None,
+        count: int = 1,
+    ) -> None:
+        if self._activity is None:
+            return
+        try:
+            self._activity.record(kind, ok, summary, detail, ts=ts, count=count)
+        except Exception:
+            logger.warning("[douyin_mover] 写活动记录失败", exc_info=True)
+
+    def _alert(self, text: str) -> None:
+        notifier = self._notifier
+        if notifier is None:
+            return
+        try:
+            notifier.notify(text)
+        except Exception:
+            logger.warning("[douyin_mover] 发送告警失败", exc_info=True)
+
+    def _platform_name_of(self, target: TargetRef) -> str:
+        if self._platform_name is None:
+            return ""
+        try:
+            return str(self._platform_name(target.adapter_id) or "")
+        except Exception:
+            return ""
+
+    def _target_text(self, target: TargetRef) -> str:
+        return target_text(target, self._platform_name_of(target))
+
+    def _record_received(self, msg: IncomingMessage, hits: list[Any], jobs: list[DeliveryJob]) -> None:
+        source = _source_text(msg)
+        kind = MESSAGE_KIND_TEXT.get(msg.kind, "消息")
+        if jobs:
+            summary = f"收到 {source} 的 {kind}，已加入发送队列（{len(jobs)} 个目标）"
+        elif hits:
+            summary = f"收到 {source} 的 {kind}，目标已在队列中，未重复加入"
+        else:
+            summary = f"收到 {source} 的 {kind}，没有规则命中，未转发"
+        detail = {
+            "message_id": msg.id,
+            "kind": msg.kind,
+            "source": {
+                "kind": msg.source.kind,
+                "chat_id": msg.source.chat_id,
+                "chat_name": msg.source.chat_name,
+                "sender_name": msg.source.sender_name,
+            },
+            "routes": list(dict.fromkeys(h.route.id for h in hits)),
+            "targets": [policy.target_key(h.target) for h in hits],
+            "jobs": len(jobs),
+        }
+        self._record("received", True, summary, detail)
+
+    def _maybe_prune(self, now: float) -> None:
+        if self._dedupe is None:
+            return
+        self._since_prune += 1
+        if self._since_prune < _PRUNE_EVERY:
+            return
+        self._since_prune = 0
+        try:
+            self._dedupe.prune(now)
+        except Exception:
+            logger.warning("[douyin_mover] 清理去重键失败", exc_info=True)
+
+
+def _source_text(msg: IncomingMessage) -> str:
+    src = msg.source
+    if src.kind == "group":
+        group = (src.chat_name or "").strip() or "未知群聊"
+        sender = (src.sender_name or "").strip() or "未知用户"
+        return f"{group} · {sender}"
+    name = (src.chat_name or src.sender_name or "").strip()
+    return name or "未知用户"

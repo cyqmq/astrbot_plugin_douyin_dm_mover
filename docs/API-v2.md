@@ -150,8 +150,8 @@ https://www.douyin.com/video/123     ← 有链接才出现
       "kind": "forwarded",
       "kind_text": "已转发",
       "ok": true,
-      "summary": "阿明 的 文本 已发到 NapCat · 群聊 · 987654321",
-      "detail": { "message_id": "…", "route_id": "r1", "target": "…" }
+      "summary": "消息已发到 NapCat · 群聊 · 987654321",
+      "detail": { "message_id": "…", "route_id": "r1", "target": "…", "attempts": 1 }
     },
     {
       "ts": 1767250000,
@@ -175,6 +175,20 @@ https://www.douyin.com/video/123     ← 有链接才出现
   ]
 }
 ```
+
+活动事件 `detail` 字段（界面按需展示，没有的不显示）：
+
+| `kind` | `summary` 示例 | `detail` 字段 |
+|---|---|---|
+| `received` | `收到 阿明 的 文本，已加入发送队列（1 个目标）`（没命中规则时为 `……，没有规则命中，未转发`） | `message_id`、`kind`、`source{kind,chat_id,chat_name,sender_name}`、`routes`（规则 id 列表）、`targets`（目标键列表）、`jobs`（新入队任务数） |
+| `forwarded` | `消息已发到 NapCat · 群聊 · 987654321` | `message_id`、`route_id`、`target`、`attempts` |
+| `failed` | `发送失败（NapCat · 群聊 · 987654321）：原因` | 同上 + `error`（失败原因，中文） |
+| `recovered` | 同 `RecoveryReport.summary()` | 同 `recovery/run` 返回的 `report` |
+| `state` | `抖音账号「搬运小号」：在线` / `……：需要重新登录（原因）` | `state`、`state_text`、`nickname`、`last_error` |
+
+- 同一个 `message_id × 目标` 只在最终有结果时记一次（发送成功或进死信），中间重试不记活动、不告警。
+- 状态重复上报（相同状态与错误）不会重复记活动；每次「在线 → 需要重新登录」告警一次。
+- 去重跳过的重复消息只累加计数（状态接口里的 `receiver.duplicates`），不记活动。
 
 ### `GET logs`
 

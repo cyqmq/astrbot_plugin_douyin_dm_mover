@@ -103,15 +103,26 @@ class RateLimiter:
         """目标被删除后释放它的桶，避免长期运行后字典无限增长。"""
         self.buckets.pop(key, None)
 
-    def try_take(self, key: str, now: float, cost: float = 1.0) -> float:
-        """放行返回 0.0 并扣令牌；否则返回需要等待的秒数（不扣令牌）。"""
+    def _bucket(self, key: str) -> TokenBucket:
         bucket = self.buckets.get(key)
         if bucket is None:
             bucket = TokenBucket(self.per_target_per_min)
             self.buckets[key] = bucket
-        wait = max(self.global_bucket.wait_time(now, cost), bucket.wait_time(now, cost))
+        return bucket
+
+    def wait_time(self, key: str, now: float, cost: float = 1.0) -> float:
+        """只看不扣：0.0 = 现在能发；否则返回还要等多少秒（用于先挑能发的任务，不浪费令牌）。"""
+        return max(self.global_bucket.wait_time(now, cost), self._bucket(key).wait_time(now, cost))
+
+    def consume(self, key: str, cost: float = 1.0) -> None:
+        """真正发出后扣令牌（全局与目标各扣一份）。"""
+        self.global_bucket.consume(cost)
+        self._bucket(key).consume(cost)
+
+    def try_take(self, key: str, now: float, cost: float = 1.0) -> float:
+        """放行返回 0.0 并扣令牌；否则返回需要等待的秒数（不扣令牌）。"""
+        wait = self.wait_time(key, now, cost)
         if wait > 0:
             return wait
-        self.global_bucket.consume(cost)
-        bucket.consume(cost)
+        self.consume(key, cost)
         return 0.0

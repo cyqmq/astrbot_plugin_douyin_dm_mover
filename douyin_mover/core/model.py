@@ -9,12 +9,41 @@ from typing import Any
 
 # ---- 枚举值：字符串常量，方便 JSON 存储与前后端共用 ----
 MESSAGE_KINDS = ("text", "image", "video_card", "emoji", "voice", "other")
+MESSAGE_KIND_TEXT = {
+    "text": "文本",
+    "image": "图片",
+    "video_card": "视频卡片",
+    "emoji": "表情",
+    "voice": "语音",
+    "other": "其他",
+}
 SOURCE_KINDS = ("private", "group")
 TARGET_KINDS = ("group", "private")
 ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state")
-JOB_STATUSES = ("pending", "sending", "done", "failed")
+ACTIVITY_KIND_TEXT = {
+    "received": "收到消息",
+    "forwarded": "已转发",
+    "failed": "发送失败",
+    "recovered": "断线补回",
+    "state": "状态变化",
+}
+JOB_STATUSES = ("pending", "sending", "done", "failed")  # failed = 死信（重试用完或再试也没用）
 ACCOUNT_STATES = ("stopped", "logging_in", "online", "reconnecting", "needs_login")
+ACCOUNT_STATE_TEXT = {
+    "stopped": "未启动",
+    "logging_in": "正在登录",
+    "online": "在线",
+    "reconnecting": "正在重连",
+    "needs_login": "需要重新登录",
+}
 RECEIVER_STATES = ("stopped", "connecting", "receiving", "reconnecting", "needs_login")
+RECEIVER_STATE_TEXT = {
+    "stopped": "未开始接收",
+    "connecting": "正在连接",
+    "receiving": "接收正常",
+    "reconnecting": "正在重连",
+    "needs_login": "登录已失效",
+}
 
 RECOVERY_REASONS = {
     "first_connect": "首次连接，建立位置记录",

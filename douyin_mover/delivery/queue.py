@@ -4,7 +4,10 @@
 - 同一条消息 × 同一个目标只保留一个任务（重复投递、重复命中、失败后再入队都被挡掉）；
 - 取任务即标记「发送中」并记一次尝试；启动时把上次卡在「发送中」的任务放回待发
   （至少一次投递：宁可重发，不丢）；
-- 发送成功后删除任务（已送达）；发送失败记下原因（重试、限速、死信在后续步骤补上）。
+- 发送成功后删除任务（已送达）；还能重试的失败放回待发并定好下次时间（next_at），
+  重试用完或再试也没用的失败记为 failed（死信，保留原因，不再重发）；
+- 取出任务时可传 allow(target_key)：被限流的目标先跳过，不挡其它目标的消息，
+  同一目标内部仍严格按入队顺序。
 """
 
 from __future__ import annotations
@@ -130,15 +133,29 @@ class DeliveryQueue:
             )
         return job
 
-    def claim_next(self, now: float | None = None) -> DeliveryJob | None:
-        """取出下一条到期的待发任务并标记为「发送中」（尝试次数 +1）；没有则返回 None。"""
+    def claim_next(
+        self,
+        now: float | None = None,
+        *,
+        allow: Callable[[str], bool] | None = None,
+    ) -> DeliveryJob | None:
+        """取出下一条到期的待发任务并标记为「发送中」（尝试次数 +1）；没有则返回 None。
+
+        allow 用来按目标跳过暂时不能发的任务（限流）；不传表示都放行。
+        """
         now = float(self._clock() if now is None else now)
         with self._store.transaction() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM jobs WHERE status = 'pending' AND next_at <= ? "
-                "ORDER BY created_at, rowid LIMIT 1",
+                "ORDER BY created_at, rowid",
                 (now,),
-            ).fetchone()
+            ).fetchall()
+            row = None
+            for candidate in rows:
+                if allow is not None and not allow(str(candidate["target_key"])):
+                    continue
+                row = candidate
+                break
             if row is None:
                 return None
             attempts = int(row["attempts"]) + 1
@@ -155,14 +172,31 @@ class DeliveryQueue:
         """发送成功：删除任务（已送达，不再保留）。"""
         self._store.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
+    def mark_retry(self, job_id: str, error: str, *, next_at: float, now: float | None = None) -> DeliveryJob | None:
+        """这次失败但还能重试：放回待发，定好下次尝试时间，保留失败原因。"""
+        now = float(self._clock() if now is None else now)
+        self._store.execute(
+            "UPDATE jobs SET status = 'pending', next_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            (float(next_at), str(error or ""), now, job_id),
+        )
+        return self.get(job_id)
+
     def mark_failed(self, job_id: str, error: str, *, now: float | None = None) -> DeliveryJob | None:
-        """发送失败：记为失败并保存原因（面向用户的中文说明）。"""
+        """最终失败（死信）：记为失败并保存原因（面向用户的中文说明），不再重发。"""
         now = float(self._clock() if now is None else now)
         self._store.execute(
             "UPDATE jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?",
             (str(error or ""), now, job_id),
         )
         return self.get(job_id)
+
+    def next_due(self, now: float | None = None) -> float | None:
+        """下一条待发任务还要等多少秒（没有待发任务返回 None；已到期返回 0.0）。"""
+        rows = self._store.query("SELECT MIN(next_at) AS nxt FROM jobs WHERE status = 'pending'")
+        if not rows or rows[0]["nxt"] is None:
+            return None
+        now = float(self._clock() if now is None else now)
+        return max(0.0, float(rows[0]["nxt"]) - now)
 
     def requeue_stale(self, now: float | None = None) -> int:
         """把上次进程退出时卡在「发送中」的任务放回待发，返回放回了几条。"""

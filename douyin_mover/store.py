@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv (
@@ -37,6 +37,20 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_next ON jobs(status, next_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_message_target ON jobs(message_id, target_key);
+CREATE TABLE IF NOT EXISTS sent_keys (
+    key TEXT PRIMARY KEY,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sent_keys_ts ON sent_keys(ts);
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity(ts);
 """
 
 
@@ -64,6 +78,12 @@ class Store:
                 self._conn.close()
                 raise RuntimeError(
                     f"数据文件版本 {row['value']} 比当前程序支持的版本 {SCHEMA_VERSION} 新，请升级插件"
+                )
+            elif _to_int(row["value"]) < SCHEMA_VERSION:
+                # 旧版本数据文件：2.0 的表结构只增不改，上面的建表语句已补齐缺的表，这里只更新版本号
+                self._conn.execute(
+                    "UPDATE kv SET value = ? WHERE key = 'schema_version'",
+                    (str(SCHEMA_VERSION),),
                 )
 
     def close(self) -> None:

@@ -102,7 +102,7 @@ def queue(store):
 class TestStore:
     def test_kv_and_schema_version(self, tmp_path):
         s = Store(tmp_path / "state.db")
-        assert s.get_kv("schema_version") == "1"
+        assert s.get_kv("schema_version") == "2"
         assert s.get_kv("missing") is None
         assert s.get_kv("missing", "d") == "d"
         s.set_kv("k", "v")
@@ -258,7 +258,12 @@ class TestWorker:
         sink = FakeSink()
         sink.fail_times = 1
         results = []
-        worker = DeliveryWorker(queue, sink, on_result=lambda job, ok, err: results.append((job.message_id, ok, err)))
+        worker = DeliveryWorker(
+            queue,
+            sink,
+            settings={"retry_max_attempts": 1},
+            on_result=lambda job, ok, err: results.append((job.message_id, ok, err)),
+        )
         job1 = queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="a")])
         queue.enqueue("c1:m2", "r1", GROUP, [RenderedMessage(text="b")])
         assert worker.run_once() is True
@@ -284,7 +289,7 @@ class TestWorker:
             def platforms(self):
                 return []
 
-        worker = DeliveryWorker(queue, BoomSink())
+        worker = DeliveryWorker(queue, BoomSink(), settings={"retry_max_attempts": 1})
         job = queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="a")])
         assert worker.run_once() is True
         assert queue.get(job.id).last_error == "RuntimeError"
@@ -336,17 +341,20 @@ class TestWorker:
                 self.real = real
                 self.calls = 0
 
-            def claim_next(self, now=None):
+            def claim_next(self, now=None, *, allow=None):
                 self.calls += 1
                 if self.calls == 1:
                     raise RuntimeError("db busy")
-                return self.real.claim_next(now)
+                return self.real.claim_next(now, allow=allow)
 
             def mark_done(self, job_id):
                 return self.real.mark_done(job_id)
 
             def mark_failed(self, job_id, error, now=None):
                 return self.real.mark_failed(job_id, error, now=now)
+
+            def next_due(self, now=None):
+                return None
 
         sink = FakeSink()
         worker = DeliveryWorker(FlakyQueue(queue), sink, poll_interval=0.01)
@@ -747,7 +755,9 @@ class TestPipelineEndToEnd:
     def test_failed_delivery_recorded_and_duplicate_blocked(self, queue):
         sink = FakeSink()
         sink.fail_times = 1
-        pipeline, worker, _ = self._build(queue, [make_route()], sink=sink)
+        pipeline, worker, _ = self._build(
+            queue, [make_route()], sink=sink, settings={"retry_max_attempts": 1}
+        )
         pipeline.handle(make_msg(id="c1:m1"))
         assert worker.run_once() is True
         assert queue.counts()["failed"] == 1

@@ -37,6 +37,9 @@ extend-ignore = []
 "douyin_mover/douyin/alemonjs/*.py" = ["BLE001", "S110", "S112"]
 # 2.0 投递层：发送端抛任何异常都只能算这次失败，不能把投递线程带崩；读平台列表失败返回空
 "douyin_mover/delivery/*.py" = ["BLE001", "S110"]
+# 2.0 应用层胶水：活动记录 / 告警失败只记日志，不能影响搬运主流程
+"douyin_mover/app/notify.py" = ["BLE001", "S110"]
+"douyin_mover/app/pipeline.py" = ["BLE001", "S110"]
 # 测试代码：允许 assert / 宽异常捕获等测试惯用写法
 "tests/**/*.py" = ["ALL"]
 

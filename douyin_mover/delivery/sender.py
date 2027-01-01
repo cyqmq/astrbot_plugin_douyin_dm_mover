@@ -29,7 +29,7 @@ from .ports import PlatformInfo, SendError
 
 logger = logging.getLogger("douyin_mover.delivery")
 
-__all__ = ["AstrBotQqSink", "platform_infos", "split_text", "umo_of"]
+__all__ = ["AstrBotQqSink", "platform_infos", "run_awaitable", "split_text", "umo_of"]
 
 _MESSAGE_TYPES = {"group": "GroupMessage", "private": "FriendMessage"}
 _IMAGE_TYPES = ("image", "emoji")
@@ -151,9 +151,8 @@ class AstrBotQqSink:
         for chain in self.build_chains(message, media_per_message=per_message):
             coro = self._context.send_message(umo, chain)
             try:
-                result = self._run(coro)
+                result = run_awaitable(coro, self._submit)
             except Exception as exc:
-                _close_coro(coro)
                 text = str(exc).strip() or type(exc).__name__
                 raise SendError(text) from exc
             if result is False:
@@ -203,10 +202,19 @@ class AstrBotQqSink:
             raise SendError("没有可发送的内容", retryable=False)
         return chains
 
-    def _run(self, coro: Awaitable[Any]) -> Any:
-        if self._submit is not None:
-            return self._submit(coro)
+
+def run_awaitable(coro: Awaitable[Any], submit: Callable[[Awaitable[Any]], Any] | None = None) -> Any:
+    """把协程跑完并返回结果：优先交给 AstrBot 事件循环（submit），否则 asyncio.run。
+
+    失败时把没跑完的协程关掉再抛出，避免「coroutine was never awaited」警告。
+    """
+    try:
+        if submit is not None:
+            return submit(coro)
         return asyncio.run(coro)
+    except BaseException:
+        _close_coro(coro)
+        raise
 
 
 def _close_coro(coro: Any) -> None:
