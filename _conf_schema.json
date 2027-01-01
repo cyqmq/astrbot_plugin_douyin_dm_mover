@@ -209,7 +209,56 @@
         }
       }
     },
-    "description": "来源/类型开关（嵌套对象；通常由 Web 控制台维护）"
+    "description": "来源/类型开关（嵌套对象；通常由 Web 控制台维护）",
+    "items": {
+      "douyin": {
+        "type": "object",
+        "description": "抖音来源",
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "default": true,
+            "description": "启用抖音来源"
+          },
+          "types": {
+            "type": "object",
+            "description": "消息类型开关",
+            "items": {
+              "text": {
+                "type": "bool",
+                "default": true,
+                "description": "文本消息"
+              },
+              "image": {
+                "type": "bool",
+                "default": true,
+                "description": "图片消息"
+              },
+              "video_card": {
+                "type": "bool",
+                "default": true,
+                "description": "视频卡片"
+              },
+              "emoji": {
+                "type": "bool",
+                "default": false,
+                "description": "表情消息"
+              },
+              "voice": {
+                "type": "bool",
+                "default": false,
+                "description": "语音消息"
+              },
+              "other": {
+                "type": "bool",
+                "default": true,
+                "description": "其他类型消息"
+              }
+            }
+          }
+        }
+      }
+    }
   },
   "dedup_enabled": {
     "type": "bool",

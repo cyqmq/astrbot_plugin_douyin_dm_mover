@@ -141,6 +141,25 @@ def test_every_key_has_type_default_description() -> None:
         )
 
 
+def test_object_entries_declare_items_recursively() -> None:
+    """AstrBot 规范：type=object 必须带 items，且嵌套 object 同样需要。"""
+    schema = _load_schema()
+
+    def walk(node: dict, path: str) -> None:
+        for key, entry in node.items():
+            assert isinstance(entry, dict), f"{path}{key} 应为对象"
+            if entry.get("type") == "object":
+                items = entry.get("items")
+                assert isinstance(items, dict) and items, (
+                    f"{path}{key} 为 object 但缺少必需的 items 字段"
+                )
+                walk(items, f"{path}{key}.items.")
+            elif "items" in entry:
+                assert isinstance(entry["items"], dict), f"{path}{key}.items 应为对象"
+
+    walk(schema, "")
+
+
 def test_new_keys_present_with_expected_type_and_default() -> None:
     schema = _load_schema()
     for key, expected in NEW_KEYS.items():
@@ -159,7 +178,7 @@ def test_required_code_keys_all_exist() -> None:
 def test_metadata_version_is_semver_151() -> None:
     version = _metadata_version()
     assert SEMVER_RE.match(version), f"version 不是合法 semver: {version!r}"
-    assert version == "1.51.0"
+    assert version == "1.51.1"
 
 
 def test_main_no_hardcoded_old_version() -> None:

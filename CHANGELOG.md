@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [1.51.1] - 2027-01-01
+
+### Fixed
+- **`_conf_schema.json` 校验失败（缺少必需的 `items` 字段）**：`sources` 为 `type: "object"` 但未声明 `items`，
+  导致 AstrBot 插件更新/配置表单校验不通过。现为 `sources` 及其嵌套的 `douyin` / `types` 补齐 `items` 子 Schema
+  （`enabled` 与 6 个消息类型开关），并新增 `tests/test_schema.py` 递归校验所有 `object` 项必须带非空 `items`。
+
 ## [1.51.0] - 2027-01-01
 
 ### Added

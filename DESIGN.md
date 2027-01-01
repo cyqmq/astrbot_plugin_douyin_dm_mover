@@ -2,7 +2,7 @@
 
 > 插件名：`astrbot_plugin_douyin_dm_mover`（短标识 `douyin_dm_mover`）
 > 目标平台：AstrBot（QQ 侧：NapCat / 官方 Bot 均可用）
-> 状态：**已实现，维护中；随 1.51.0 同步**
+> 状态：**已实现，维护中；随 1.51.1 同步**
 
 ---
 
