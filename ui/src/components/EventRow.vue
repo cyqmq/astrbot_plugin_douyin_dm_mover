@@ -1,5 +1,5 @@
 <script setup>
-// 一条活动记录：收到 / 已送达 / 发送失败 / 已跳过 / 已忽略 / 断线补回 / 状态变化。
+// 一条活动记录：收到 / 已送达 / 发送失败 / 媒体下载失败 / 已跳过 / 已忽略 / 断线补回 / 状态变化。
 // 首页用 compact 模式（时间带日期、类型和一句话）；记录页显示明细与操作（重试 / 忽略需确认 / 撤销忽略）。
 import { computed, ref } from 'vue'
 import { fmtFuture, fmtGap, fmtTime, kindText, kindTone, retryHint } from '../shared.js'
@@ -105,6 +105,20 @@ function confirmIgnore() {
           <span v-if="nextText" class="ev-chip" :class="{ warn: pend && pend.status === 'retrying' }">{{ nextText }}</span>
         </div>
         <p v-if="retryTip" class="ev-hint">{{ retryTip }}</p>
+      </template>
+
+      <!-- 媒体下载失败：原消息 / 会话 / 媒体序号 / 失败原因 -->
+      <template v-if="e.kind === 'media_failed' && !compact">
+        <p v-if="d.error" class="ev-reason">原因：{{ d.error }}</p>
+        <div class="ev-meta">
+          <span v-if="targetName" class="ev-chip">目标：{{ targetName }}</span>
+          <span v-if="d.source && (d.source.chat_name || d.source.sender_name)" class="ev-chip">
+            会话：{{ d.source.chat_name || d.source.sender_name }}
+          </span>
+          <span v-if="d.message_id" class="ev-chip">原消息：{{ d.message_id }}</span>
+          <span v-if="d.media_index" class="ev-chip">第 {{ d.media_index }} 个媒体</span>
+          <span v-if="d.url" class="ev-chip ev-chip-url">链接：{{ d.url }}</span>
+        </div>
       </template>
 
       <!-- 断线补回：只记录不转发 -->

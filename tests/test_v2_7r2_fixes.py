@@ -170,8 +170,9 @@ def test_metrics_include_matched(make_service):
     assert today["skipped_duplicate"] == 1
     assert today["skipped"] == 1
     assert today["matched"] == 2  # 收到 − 已跳过
-    assert "收到 = 已跳过 + 已送达 + 部分成功 + 发送失败" in metrics["definitions"]["received"]
+    assert "收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败" in metrics["definitions"]["received"]
     assert "此刻数量" in metrics["definitions"]["retrying"]
+    assert today["media_failed"] == 0 and "media_failed" in metrics["definitions"]
 
 
 def _fail_one_job(svc):
@@ -222,6 +223,91 @@ def test_media_issue_can_retry_when_job_known(make_service):
     assert res["ok"] is True and "重新拉取媒体" in res["detail"]
     assert svc.pending_store.get(linked.id).status == "resolved"
     assert svc.queue.get(job.id).status == "pending"
+
+
+def test_media_failed_activity_and_metric(make_service):
+    svc = make_service()
+    target = svc.save_target({"adapter": "aiocqhttp", "kind": "group", "value": "987654", "display_name": "福利群"})["target"]
+    svc.save_rules(
+        [
+            {
+                "id": "r1",
+                "name": "规则一",
+                "enabled": True,
+                "match": {"sources": [], "types": []},
+                "targets": [{"target_id": target["id"], "template_id": ""}],
+            }
+        ]
+    )
+    issue = svc.pending_store.add(
+        "media_download_failed",
+        "阿明 的图片消息里有一张图片下载失败：链接已过期",
+        {
+            "message_id": "c1:m10",
+            "target": "aiocqhttp:group:987654",
+            "url": "https://x/a.jpg",
+            "media_index": 1,
+            "error": "链接已过期",
+            "source": {"kind": "private", "chat_id": "1001", "chat_name": "阿明"},
+        },
+    )
+    events = svc.activity_list(kind="media_failed")["events"]
+    assert len(events) == 1
+    event = events[0]
+    assert event["kind_text"] == "媒体下载失败" and "媒体下载失败（福利群）" in event["summary"]
+    detail = event["detail"]
+    assert detail["issue_id"] == issue.id and detail["message_id"] == "c1:m10"
+    assert detail["media_index"] == 1 and detail["error"] == "链接已过期" and detail["url"] == "https://x/a.jpg"
+    assert detail["source"]["chat_name"] == "阿明"
+    assert svc.activity_list()["counts"]["media_failed"] == 1
+    assert svc.metrics()["total"]["media_failed"] == 1
+    # 重复上报（同类型 + 同摘要）只更新已有问题，不重复写活动、不重复计数
+    svc.pending_store.add(
+        "media_download_failed", "阿明 的图片消息里有一张图片下载失败：链接已过期", {"url": "https://x/b.jpg"}
+    )
+    assert len(svc.activity_list(kind="media_failed")["events"]) == 1
+    assert svc.metrics()["total"]["media_failed"] == 1
+
+
+def test_retry_all_includes_media_issue(make_service):
+    svc = make_service()
+    job = _fail_one_job(svc)
+    issue = svc.pending_store.add(
+        "media_download_failed",
+        "图片下载失败：链接已过期",
+        {"message_id": job.message_id, "target": "aiocqhttp:group:123", "url": "https://x", "job_id": job.id},
+    )
+    res = svc.retry_all_pending()
+    assert res["ok"] is True and res["retried"] == 1 and res["media_retried"] == 1
+    assert "重新拉取媒体" in res["detail"]
+    assert svc.queue.get(job.id).status == "pending"
+    assert svc.pending_store.get(issue.id).status == "resolved"
+
+
+def test_save_rules_puts_fallback_last(make_service):
+    svc = make_service()
+    target = svc.save_target({"adapter": "aiocqhttp", "kind": "group", "value": "123"})["target"]
+    rules = [
+        {
+            "id": "fb",
+            "name": "兜底",
+            "enabled": True,
+            "fallback": True,
+            "match": {"sources": [], "types": []},
+            "targets": [{"target_id": target["id"], "template_id": ""}],
+        },
+        {
+            "id": "r1",
+            "name": "普通",
+            "enabled": True,
+            "fallback": False,
+            "match": {"sources": [], "types": ["text"]},
+            "targets": [{"target_id": target["id"], "template_id": ""}],
+        },
+    ]
+    res = svc.save_rules(rules)
+    assert res["ok"] is True
+    assert [r["id"] for r in svc.rules()["rules"]] == ["r1", "fb"]
 
 
 def test_activity_list_includes_counts(make_service):

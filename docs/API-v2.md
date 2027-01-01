@@ -130,8 +130,8 @@
 - `targets` 每一项是「目标资源引用」：`target_id` 是 `targets` 接口里的目标 `id`；`template_id` 是这条规则给这个目标用的模板（空 = 用目标自己的默认模板，再没有就用内置默认模板）。同一个目标在不同规则里可以用不同模板。
 - `match.sources`：空 = 所有来源；`kind` 为 `private`（好友 uid）或 `group`（抖音群 id）。
 - `match.types`：空 = 所有类型；取值 `text` / `image` / `video_card` / `emoji` / `voice` / `other`。
-- `fallback: true` 为兜底规则：仅当没有其他规则命中时使用。
-- 数组顺序即优先级。
+- `fallback: true` 为兜底规则：仅当没有普通规则命中时使用；保存时后端会把兜底规则稳定排到数组最后（普通规则之间保持原有顺序，多个兜底之间保持原有顺序）。界面把兜底固定显示在最后、不提供上下移。
+- 数组顺序即普通规则的匹配顺序；一条消息可以命中多条普通规则（都会转发）。
 - 目标资源被停用（`enabled: false`）后，引用它的规则不会把它解析成发送目标（这条规则可能就没有可发的目标了，消息记为「没有规则命中」跳过）。
 
 ### `POST rules`（或 `PUT rules`）
@@ -141,6 +141,7 @@
 - `mode`：`"enable"`（默认）= 启用规则，做完整校验（包括：引用的模板必须通过硬校验，并按目标所在平台校验，QQ 官方机器人媒体数锁 1）；`"draft"` = 存草稿，模板问题先不拦，只检查引用是否存在。
 - 校验不通过返回 `{ ok: false, detail: "规则没有保存，请检查下面的问题", issues: ["中文问题…"] }`，原规则不变。
 - 校验内容：id 唯一、来源/类型取值合法、目标资源存在且不是草稿、没有停用、模板存在且（启用时）通过硬校验。
+- 保存成功后返回的规则顺序里，兜底规则一定排在最后。
 - 兼容旧写法：目标直接写 `{ "adapter_id", "kind", "target_id" }`（内嵌目标）时，后端按「平台 + 类型 + 编号」自动生成（或复用已有的）目标资源，规则保存成目标资源引用。
 
 ---
@@ -359,7 +360,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
       "ignorable": true,
       "next_retry_at": 0,
       "actions": ["retry", "ignore"],
-      "detail": { "job_id": "job_media", "message_id": "c1:m2", "url": "https://…", "error": "链接已过期" }
+      "detail": { "job_id": "job_media", "message_id": "c1:m2", "target": "aiocqhttp:group:123", "url": "https://…", "media_index": 1, "error": "链接已过期", "source": { "kind": "private", "chat_id": "1", "chat_name": "阿明" } }
     },
     {
       "id": "login",
@@ -423,7 +424,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 ### `POST pending/retry_all`
 
-请求体 `{}`。只把可重试 / 不确定的发送失败批量放回队列，不可重试的跳过。返回 `{ ok, retried, skipped, detail }`。
+请求体 `{}`。把可重新拉取的媒体下载失败（重新拉取媒体再发一次，同时把对应问题标为已处理）和可重试 / 不确定的发送失败批量放回队列，不可重试的跳过。返回 `{ ok, retried, media_retried, skipped, detail }`：`retried` 是放回队列的总数（含重新拉取的媒体问题），`media_retried` 是其中媒体下载失败的数量。界面按钮叫「全部重试 / 重新拉取」，点击前会再确认一次。
 
 ---
 
@@ -435,7 +436,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 {
   "ok": true,
   "day": "2027-01-02",
-  "today": { "received": 3, "matched": 2, "forwarded": 1, "partial": 0, "failed": 1, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
+  "today": { "received": 3, "matched": 2, "forwarded": 1, "partial": 0, "failed": 1, "media_failed": 0, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
   "total": { "...": "同 today，累计" },
   "definitions": { "received": "实时收到的消息（不含断线补回）…", "...": "每个指标的中文口径" }
 }
@@ -445,11 +446,12 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 | 字段 | 口径 |
 |---|---|
-| `received` | 实时收到的消息（含重复推来的、没命中规则的；不含断线补回）。`received = skipped + forwarded + partial + failed + 待出结果` |
+| `received` | 实时收到的消息（含重复推来的、没命中规则的；不含断线补回）。`received = skipped + forwarded + partial + failed + media_failed + 待出结果` |
 | `matched` | 命中规则并生成发送任务的消息（`received − skipped`，即流程里「命中规则 / 排版并排队」的条数） |
 | `forwarded` | 消息级：所有目标都发送成功的消息（界面叫「已送达」） |
 | `partial` | 消息级：部分目标成功、部分失败的消息（单独计，不算 `forwarded`） |
-| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内）；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，单独列在待处理里 |
+| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内）；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里 |
+| `media_failed` | 消息级：媒体下载失败、没能发送的消息（**单列**，不算在 `failed` 里）；媒体下载失败问题第一次入库时累加，处理进度见 `GET pending`，活动记录里对应 `media_failed`（界面筛选叫「媒体失败」） |
 | `ignored` | 已忽略的发送失败（仍算失败，不再提醒；今日按忽略时间算） |
 | `recovered` | 断线补回的消息，只记录不转发（单列，不计入 `received`） |
 | `skipped` | 未转发并跳过的消息 = `skipped_duplicate` + `skipped_no_rule` + `skipped_empty` |
@@ -460,6 +462,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 - 时间戳存 UTC；`today` 按服务器本地日期派生（本地 0 点重置），`total` 累计不重置。
 - 重试成功后消息级结果会修正（例如 `failed` → `forwarded`），计数随之加减；`ignored` 是单列，不影响 `failed`。
+- 对账：`收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败`（有还在排队 / 等待重试的消息时，差额就是「待出结果」）；媒体下载失败单列，不算在发送失败里。界面首页的流程条、对账行和指标卡都按这个公式显示。
 - 旧口径：`queue.record_outcome` 记录每条「消息 × 目标」的结果，一条消息的所有目标都有最终结果后结算一次（`forwarded` / `partial` / `failed`），结果变化时返回（之前，现在）供计数做加减。
 
 ---
@@ -498,12 +501,12 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 ### `GET activity`
 
-查询参数：`kind`（`received|forwarded|failed|recovered|state|skipped|ignored`）、`ok`（`true|false`）、`q`（关键词）、`limit`（默认 100，最多 500）。
+查询参数：`kind`（`received|forwarded|failed|media_failed|recovered|state|skipped|ignored`）、`ok`（`true|false`）、`q`（关键词）、`limit`（默认 100，最多 500）。
 
 ```json
 {
   "ok": true,
-  "counts": { "received": 1, "forwarded": 2, "failed": 2, "skipped": 2, "recovered": 1, "ignored": 1, "state": 1 },
+  "counts": { "received": 1, "forwarded": 2, "failed": 2, "media_failed": 1, "skipped": 2, "recovered": 1, "ignored": 1, "state": 1 },
   "events": [
     {
       "ts": 1767250300,
@@ -545,6 +548,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 | `received` | 收到消息 | `收到 阿明 的 文本，已加入发送队列（1 个目标）` | `message_id`、`kind`、`source{kind,chat_id,chat_name,sender_name}`、`routes`（规则 id 列表）、`targets`（目标键列表）、`jobs`（新入队任务数） |
 | `forwarded` | 已送达 | `消息已发到 福利群` | `message_id`、`route_id`、`target`、`attempts` |
 | `failed` | 发送失败 | `发送失败（通知群）：原因` | 同上 + `error`（失败原因，中文）、`failure_kind` |
+| `media_failed` | 媒体下载失败 | `媒体下载失败（福利群）：阿明 的图片消息里有一张图片下载失败：链接已过期` | `issue_id`、`type`（`media_download_failed`）、`summary`（问题摘要）、`message_id`（原消息编号）、`target`（目标键）、`url`（媒体链接）、`media_index`（第几个媒体，从 1 开始）、`error`（失败原因）、`source{kind,chat_id,chat_name,sender_name}`（来源会话）、`job_id`（有则可用于重新拉取） |
 | `skipped` | 已跳过 | `收到 阿明 的 文本，没有规则命中，已跳过` / `……，重复消息，已跳过` / `……，没有可发送的内容，已跳过` | `message_id`、`kind`、`source{…}`、`reason`（`no_rule` / `duplicate` / `empty`）、`reason_text` |
 | `ignored` | 已忽略 | `已忽略发送失败（通知群）：原因` / `已忽略媒体下载失败：…` | `job_id`、`message_id`、`route_id`、`target`、`error`（发送失败）；或 `issue_id`、`type`、`summary`（其它问题）。撤销忽略用 `POST pending/restore`：`job:<job_id>` 或 `issue_id` |
 | `recovered` | 断线补回 | 同 `RecoveryReport.summary()` | 同 `recovery/run` 返回的 `report` |
@@ -554,6 +558,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 - 同一个 `message_id × 目标` 只在最终有结果时记一次（发送成功或进死信），中间重试不记活动、不告警。
 - 状态重复上报（相同状态与错误）不会重复记活动；每次「在线 → 需要重新登录」告警一次。
 - 去重跳过的重复消息记一条 `skipped` 活动，同时累加计数。
+- 媒体下载失败问题**第一次入库**时写一条 `media_failed` 活动（`ok: false`，`summary` 带目标显示名与问题摘要）并累加 `media_failed` 计数；同一问题重复上报（同类型 + 同摘要）只更新已有问题，不重复写活动、不重复计数。首页待处理卡片的「查看关联记录」会跳到记录页并自动选中「媒体失败」筛选。
 - 断线补回的消息不转发，只记一条 `recovered` 活动（带原因与补回明细）并计入 `recovered` 指标；界面统一叫「断线补回（仅记录，不转发）」，不计入「收到」。
 
 告警规则（避免刷屏）：

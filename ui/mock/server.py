@@ -85,11 +85,12 @@ PLATFORMS = [
 PLATFORM_NAMES = {"aiocqhttp": "NapCat", "qq_official": "QQ 官方机器人", "telegram": "Telegram"}
 
 METRIC_DEFINITIONS = {
-    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败",
+    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败",
     "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "media_failed": "媒体下载失败、没能发送的消息（单列，不算在「发送失败」里；处理进度见首页「待处理事项」，记录里可按「媒体失败」筛选）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
     "recovered": "断线补回的消息，只记录不转发（不计入收到）",
     "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
@@ -199,6 +200,7 @@ def _zero_metrics() -> dict:
         "forwarded": 0,
         "partial": 0,
         "failed": 0,
+        "media_failed": 0,
         "ignored": 0,
         "recovered": 0,
         "skipped": 0,
@@ -455,13 +457,15 @@ def empty_state() -> dict:
 
 def initial_state() -> dict:
     now = _now()
-    # 口径：收到 = 已转发 + 部分成功 + 发送失败 + 已跳过（今日 12 = 8 + 0 + 2 + 2；总计 342 = 296 + 2 + 3 + 41）
+    # 口径：收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败
+    # 今日 12 = 2 + 8 + 0 + 1 + 1；总计 342 = 41 + 295 + 2 + 3 + 1（严格算平）
     today = {
         "received": 12,
         "matched": 10,
         "forwarded": 8,
         "partial": 0,
-        "failed": 2,
+        "failed": 1,
+        "media_failed": 1,
         "ignored": 0,
         "recovered": 3,
         "skipped": 2,
@@ -473,9 +477,10 @@ def initial_state() -> dict:
     total = {
         "received": 342,
         "matched": 301,
-        "forwarded": 296,
+        "forwarded": 295,
         "partial": 2,
         "failed": 3,
+        "media_failed": 1,
         "ignored": 1,
         "recovered": 12,
         "skipped": 41,
@@ -614,7 +619,17 @@ def initial_state() -> dict:
                 "status": "open",
                 "status_text": "待处理",
                 "summary": "阿明 的图片消息里有一张图片下载失败：链接已过期",
-                "detail": {"message_id": "m-10", "url": "https://example.invalid/a.jpg", "job_id": "job_media"},
+                "target": "aiocqhttp:group:987654321",
+                "target_text": "福利群",
+                "detail": {
+                    "message_id": "m-10",
+                    "url": "https://example.invalid/a.jpg",
+                    "job_id": "job_media",
+                    "target": "aiocqhttp:group:987654321",
+                    "media_index": 1,
+                    "error": "链接已过期",
+                    "source": {"kind": "private", "chat_id": "1001", "chat_name": "阿明", "sender_name": "阿明"},
+                },
                 "retryable": True,
                 "ignorable": True,
                 "next_retry_at": 0.0,
@@ -686,6 +701,25 @@ def initial_state() -> dict:
                     "attempts": 4,
                     "error": "对方群还没有拉机器人进群",
                     "failure_kind": "retryable",
+                },
+            },
+            {
+                "ts": now - 600,
+                "kind": "media_failed",
+                "kind_text": "媒体下载失败",
+                "ok": False,
+                "summary": "媒体下载失败（福利群）：阿明 的图片消息里有一张图片下载失败：链接已过期",
+                "detail": {
+                    "issue_id": "issue:p1",
+                    "type": "media_download_failed",
+                    "summary": "阿明 的图片消息里有一张图片下载失败：链接已过期",
+                    "message_id": "m-10",
+                    "target": "aiocqhttp:group:987654321",
+                    "url": "https://example.invalid/a.jpg",
+                    "media_index": 1,
+                    "error": "链接已过期",
+                    "source": {"kind": "private", "chat_id": "1001", "chat_name": "阿明", "sender_name": "阿明"},
+                    "job_id": "job_media",
                 },
             },
             {
@@ -1058,9 +1092,11 @@ class MockState:
                             issues.append(f"规则「{name}」第 {j + 1} 个目标：模板「{templates[tpl_id]['name']}」有问题，请先修正")
         if issues:
             return {"ok": False, "detail": "规则没有保存，请检查下面的问题", "issues": issues}
+        # 兜底规则固定在最后（稳定排序，普通规则之间保持原有顺序）
+        ordered = sorted(rules, key=lambda r: bool(r.get("fallback")) if isinstance(r, dict) else False)
         with self.lock:
-            self.state["rules"] = copy.deepcopy(rules)
-        return {"ok": True, "detail": f"已保存 {len(rules)} 条规则，立即生效", "issues": []}
+            self.state["rules"] = copy.deepcopy(ordered)
+        return {"ok": True, "detail": f"已保存 {len(ordered)} 条规则，立即生效", "issues": []}
 
     # ---- 目标资源 ----
     def targets(self) -> dict:
@@ -1475,6 +1511,29 @@ class MockState:
             self._tick()
             retried = 0
             skipped = 0
+            media_retried = 0
+            # 先处理能重新拉取的媒体下载失败（重新拉取媒体再发一次）
+            for item in list(self.state["pending"]):
+                if item.get("type") != "media_download_failed":
+                    continue
+                detail_data = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+                if not (item.get("retryable") and detail_data.get("job_id")):
+                    continue
+                self.state["pending"].remove(item)
+                self.state["queue"]["retrying"] = int(self.state["queue"].get("retrying", 0)) + 1
+                self.state["events"].insert(
+                    0,
+                    {
+                        "ts": _now(),
+                        "kind": "state",
+                        "kind_text": "状态变化",
+                        "ok": True,
+                        "summary": "已重新拉取媒体并重新加入队列",
+                        "detail": {"job_id": detail_data.get("job_id"), "message_id": detail_data.get("message_id", "")},
+                    },
+                )
+                retried += 1
+                media_retried += 1
             for item in list(self.state["pending"]):
                 if item.get("type") != "send_failed" or item.get("status") != "failed":
                     continue
@@ -1489,6 +1548,12 @@ class MockState:
                 self.state["queue"]["retrying"] = int(self.state["queue"].get("retrying", 0)) + 1
                 retried += 1
             if retried:
+                note = f"已把 {retried} 条发送失败重新加入队列"
+                if media_retried:
+                    note += f"（其中 {media_retried} 条重新拉取媒体）"
+                detail_data = {"retried": retried}
+                if media_retried:
+                    detail_data["media_retried"] = media_retried
                 self.state["events"].insert(
                     0,
                     {
@@ -1496,18 +1561,20 @@ class MockState:
                         "kind": "state",
                         "kind_text": "状态变化",
                         "ok": True,
-                        "summary": f"已把 {retried} 条发送失败重新加入队列",
-                        "detail": {"retried": retried},
+                        "summary": note,
+                        "detail": detail_data,
                     },
                 )
                 detail = f"已把 {retried} 条失败重新加入发送队列"
+                if media_retried:
+                    detail += f"（其中 {media_retried} 条重新拉取媒体）"
                 if skipped:
                     detail += f"；另有 {skipped} 条重试也没用，请查看后忽略"
             elif skipped:
                 detail = f"没有可以重试的失败（{skipped} 条重试也没用，请查看后忽略）"
             else:
                 detail = "没有可以重试的失败"
-            return {"ok": True, "retried": retried, "skipped": skipped, "detail": detail}
+            return {"ok": True, "retried": retried, "media_retried": media_retried, "skipped": skipped, "detail": detail}
 
     # ---- 指标 / 设置 ----
     def metrics(self) -> dict:
@@ -1674,11 +1741,11 @@ class MockState:
                     "kind": "forwarded",
                     "kind_text": "已送达",
                     "ok": True,
-                    "summary": f"测试消息已发到 {name} {kind} {value}",
+                    "summary": f"本地预览：模拟发送测试消息到 {name} {kind} {value}",
                     "detail": {"message_id": "test", "route_id": "", "target": raw, "attempts": 1},
                 },
             )
-        return {"ok": True, "detail": f"测试消息已发到 {name} {kind} {value}，请到那边看看收到没有。"}
+        return {"ok": True, "detail": f"本地预览：不会真的发出。已模拟把测试消息发到 {name} {kind} {value}。"}
 
     def alert_test(self) -> dict:
         with self.lock:

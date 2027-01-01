@@ -19,11 +19,12 @@ MESSAGE_KIND_TEXT = {
 }
 SOURCE_KINDS = ("private", "group")
 TARGET_KINDS = ("group", "private")
-ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state", "skipped", "ignored")
+ACTIVITY_KINDS = ("received", "forwarded", "failed", "media_failed", "recovered", "state", "skipped", "ignored")
 ACTIVITY_KIND_TEXT = {
     "received": "收到消息",
     "forwarded": "已送达",
     "failed": "发送失败",
+    "media_failed": "媒体下载失败",
     "recovered": "断线补回",
     "state": "状态变化",
     "skipped": "已跳过",

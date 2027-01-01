@@ -29,6 +29,7 @@ export const ui = reactive({
   drawer: false,
   login: false,
   recordsTab: 'activity',
+  recordsKind: '', // 从首页等地方跳过来时预先选中的记录筛选
   settingsAdvanced: false,
 })
 
@@ -51,6 +52,7 @@ export function setBusy(key, value) {
 export function goPage(page, opts) {
   ui.page = page
   if (opts && opts.recordsTab) ui.recordsTab = opts.recordsTab
+  if (opts && opts.recordsKind !== undefined) ui.recordsKind = String(opts.recordsKind || '')
   if (opts && opts.advanced) ui.settingsAdvanced = true
   try {
     window.scrollTo({ top: 0 })

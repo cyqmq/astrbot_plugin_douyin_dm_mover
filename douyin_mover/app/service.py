@@ -82,11 +82,12 @@ _RECEIVER_STATE_OF_ACCOUNT = {
 
 # 指标口径（接口返回 definitions，界面直接拿来当说明文字）
 _METRIC_DEFINITIONS: dict[str, str] = {
-    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败",
+    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败",
     "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "media_failed": "媒体下载失败、没能发送的消息（单列，不算在「发送失败」里；处理进度见首页「待处理事项」，记录里可按「媒体失败」筛选）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
     "recovered": "断线补回的消息，只记录不转发（不计入收到）",
     "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
@@ -101,6 +102,7 @@ _RAW_COUNTERS = (
     "forwarded",
     "partial",
     "failed",
+    "media_failed",
     "recovered",
     "duplicates",
     "skipped_no_rule",
@@ -166,7 +168,7 @@ class MoverService:
         self.store = Store(os.path.join(self._data_dir, "state.db"))
         self.queue = DeliveryQueue(self.store, clock=clock)
         self.activity = ActivityLog(self.store, clock=clock)
-        self.pending_store = PendingStore(self.store, clock=clock)
+        self.pending_store = PendingStore(self.store, clock=clock, on_add=self._on_issue_added)
         self.dedupe = DedupeWindow(
             self.store,
             lambda: self._settings.get("dedupe_window_seconds", 0),
@@ -685,6 +687,8 @@ class MoverService:
         )
         if issues:
             return {"ok": False, "detail": "规则没有保存，请检查下面的问题", "issues": issues}
+        # 兜底规则固定在最后（只在普通规则都没命中时才使用）；稳定排序，普通规则之间保持原有顺序
+        items.sort(key=lambda r: bool(r.get("fallback")) if isinstance(r, dict) else bool(getattr(r, "fallback", False)))
         if created:
             try:
                 saved_targets = self.config.save_targets(
@@ -1067,6 +1071,39 @@ class MoverService:
         detail = getattr(issue, "detail", None)
         return isinstance(detail, dict) and bool(str(detail.get("job_id") or "").strip())
 
+    def _label_for_key(self, key: str) -> str:
+        """目标键（平台:类型:编号）→ 目标显示名；找不到资源时退回平台 / 群聊编号。"""
+        parts = str(key or "").split(":")
+        if len(parts) != 3 or not parts[0] or not parts[2]:
+            return ""
+        try:
+            ref = TargetRef(adapter_id=parts[0], kind=parts[1], target_id=parts[2])
+            return self._target_label(ref)
+        except Exception:  # noqa: BLE001 - 叫法取不到不影响记录
+            return ""
+
+    def _on_issue_added(self, issue: Any) -> None:
+        """新写入待处理问题时的回调：媒体下载失败写一条活动记录并计入「媒体下载失败」指标。"""
+        if str(getattr(issue, "type", "") or "") != "media_download_failed":
+            return
+        detail = dict(getattr(issue, "detail", None) or {})
+        target_key = str(detail.get("target") or "")
+        target_name = self._label_for_key(target_key)
+        text = str(getattr(issue, "summary", "") or "")
+        summary = f"媒体下载失败（{target_name}）：{text}" if target_name else f"媒体下载失败：{text}"
+        data: dict[str, Any] = {"issue_id": str(getattr(issue, "id", "") or ""), "type": "media_download_failed", "summary": text}
+        for key in ("message_id", "target", "url", "media_index", "error", "source", "chat_name", "job_id"):
+            if key in detail and detail[key] not in ("", None):
+                data[key] = detail[key]
+        if not data.get("error"):
+            data["error"] = text
+        ts = getattr(issue, "created_at", None)
+        try:
+            self.activity.add_counter("media_failed", 1, ts=ts)
+            self.activity.record("media_failed", False, summary, data, ts=ts)
+        except Exception:  # 活动记录失败不影响问题入库
+            logger.warning("[douyin_mover] 记录媒体下载失败活动失败", exc_info=True)
+
     def _issue_item(self, issue: Any) -> dict[str, Any]:
         d = issue_to_dict(issue)
         retryable = issue.status == "open" and self._issue_retryable(issue)
@@ -1307,10 +1344,34 @@ class MoverService:
         return {"ok": False, "detail": "找不到这条记录（可能已经清理）", "item": None, "changed": False}
 
     def retry_all_pending(self) -> dict[str, Any]:
-        """批量重试：只把可重试 / 不确定的失败重新加入队列，不能重试的跳过。"""
+        """批量重试 / 重新拉取：把可重试 / 不确定的失败和能重新拉取的媒体问题放回队列，不能重试的跳过。"""
         now = float(self._clock())
         retried = 0
         skipped = 0
+        media_retried = 0
+        # 先处理能重新拉取的媒体下载失败（它们对应的任务可能同时是失败任务，先处理避免重复入队）
+        for issue in self.pending_store.list_open(limit=500):
+            if not self._issue_retryable(issue):
+                continue
+            job_id = str(issue.detail.get("job_id") or "").strip()
+            job = self.queue.get(job_id)
+            if job is None:
+                self.pending_store.resolve(issue.id, now=now)
+                continue
+            if job.ignored:
+                continue
+            if job.status == "failed":
+                updated, changed = self.queue.requeue_failed(job_id, now=now)
+                if not changed:
+                    continue
+                self.pending_store.resolve(issue.id, now=now)
+                retried += 1
+                media_retried += 1
+                if updated is not None:
+                    self.health.record_success(policy.target_key(updated.target))
+            elif job.status == "pending":
+                # 任务已经在队列里了，只把问题标为已处理
+                self.pending_store.resolve(issue.id, now=now)
         for job in self.queue.failed_jobs(include_ignored=False, limit=500):
             kind = str(job.failure_kind or "") or FAILURE_RETRYABLE
             if kind not in RETRYABLE_FAILURES:
@@ -1323,16 +1384,23 @@ class MoverService:
                     self.health.record_success(policy.target_key(updated.target))
         if retried:
             self._wake_worker()
-            self.activity.record("state", True, f"已把 {retried} 条发送失败重新加入队列", {"retried": retried})
-        if retried:
+            note = f"已把 {retried} 条发送失败重新加入队列"
+            if media_retried:
+                note += f"（其中 {media_retried} 条重新拉取媒体）"
+            detail_data: dict[str, Any] = {"retried": retried}
+            if media_retried:
+                detail_data["media_retried"] = media_retried
+            self.activity.record("state", True, note, detail_data)
             detail = f"已把 {retried} 条失败重新加入发送队列"
+            if media_retried:
+                detail += f"（其中 {media_retried} 条重新拉取媒体）"
             if skipped:
                 detail += f"；另有 {skipped} 条重试也没用，请查看后忽略"
         elif skipped:
             detail = f"没有可以重试的失败（{skipped} 条重试也没用，请查看后忽略）"
         else:
             detail = "没有可以重试的失败"
-        return {"ok": True, "retried": retried, "skipped": skipped, "detail": detail}
+        return {"ok": True, "retried": retried, "media_retried": media_retried, "skipped": skipped, "detail": detail}
 
     # ------------------------------------------------------------------
     # 指标
@@ -1355,6 +1423,7 @@ class MoverService:
                 "forwarded": src["forwarded"],
                 "partial": src["partial"],
                 "failed": src["failed"],
+                "media_failed": src["media_failed"],
                 "ignored": ignored,
                 "recovered": src["recovered"],
                 "skipped": skipped,

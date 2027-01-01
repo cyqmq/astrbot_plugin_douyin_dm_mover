@@ -8,6 +8,7 @@
     forwarded 消息级：所有目标都发送成功
     partial   消息级：部分目标成功、部分目标失败
     failed    消息级：所有目标都失败（忽略仍计入失败）
+    media_failed 消息级：媒体下载失败、没能发送（单列，不算在 failed 里）
     recovered 断线补回的消息数（只记录不转发）
     skipped_* 跳过的消息：no_rule（没有规则命中）/ duplicate（去重）/ empty（没有可发送的内容）
 - 面向用户的文字全部是普通中文，界面直接显示即可。

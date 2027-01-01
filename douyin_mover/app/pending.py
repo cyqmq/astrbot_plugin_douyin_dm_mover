@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -19,6 +20,8 @@ from ..core.model import PENDING_TYPE_TEXT, PENDING_TYPES, PendingIssue, new_id
 from ..store import Store
 
 __all__ = ["PendingStore", "issue_to_dict"]
+
+logger = logging.getLogger("douyin_mover.pending")
 
 
 def issue_to_dict(issue: PendingIssue) -> dict[str, Any]:
@@ -37,9 +40,17 @@ def issue_to_dict(issue: PendingIssue) -> dict[str, Any]:
 class PendingStore:
     """待处理问题的读写。"""
 
-    def __init__(self, store: Store, *, clock: Callable[[], float] = time.time):
+    def __init__(
+        self,
+        store: Store,
+        *,
+        clock: Callable[[], float] = time.time,
+        on_add: Callable[[PendingIssue], None] | None = None,
+    ):
         self._store = store
         self._clock = clock
+        # 新问题第一次写入时回调（重复上报复用已有记录时不回调），服务层用它写活动记录
+        self._on_add = on_add
 
     def add(
         self,
@@ -56,6 +67,7 @@ class PendingStore:
         when = float(self._clock() if now is None else now)
         text = str(summary or "").strip() or PENDING_TYPE_TEXT.get(kind, "需要处理")
         data = dict(detail or {})
+        created = False
         with self._store.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM pending_issues WHERE type = ? AND status = 'open' AND summary = ? LIMIT 1",
@@ -69,6 +81,7 @@ class PendingStore:
                 issue_id = str(row["id"])
             else:
                 issue_id = new_id("issue")
+                created = True
                 conn.execute(
                     "INSERT INTO pending_issues (id, type, status, summary, detail_json, created_at, updated_at) "
                     "VALUES (?, ?, 'open', ?, ?, ?, ?)",
@@ -76,6 +89,11 @@ class PendingStore:
                 )
         issue = self.get(issue_id)
         assert issue is not None
+        if created and self._on_add is not None:
+            try:
+                self._on_add(issue)
+            except Exception:  # 回调失败不影响问题入库
+                logger.warning("[douyin_mover] 问题入库后的回调失败", exc_info=True)
         return issue
 
     def get(self, issue_id: str) -> PendingIssue | None:

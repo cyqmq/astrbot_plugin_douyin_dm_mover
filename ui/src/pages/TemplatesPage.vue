@@ -19,6 +19,8 @@ const presets = computed(() => store.presets || [])
 const notLoggedIn = computed(() => isNotLoggedIn())
 const busy = ref('')
 const detailKey = ref('')
+const renamingId = ref('')
+const renameText = ref('')
 const preview = reactive({ key: '', loading: false, text: '', errors: [], warnings: [], empty: false, fallback: false })
 
 const BLOCK_LABEL = {
@@ -120,6 +122,8 @@ function firstIssue(res) {
   return (res && res.detail) || '操作没有成功'
 }
 
+const COPY_HINT = '可先点「重命名」改个名字；积木编辑将在下一版开放'
+
 async function copyTemplate(t) {
   const key = `copy:t:${t.id}`
   if (busy.value) return
@@ -132,7 +136,8 @@ async function copyTemplate(t) {
   })
   busy.value = ''
   if (res.ok) {
-    notify(res.detail || `已复制为「${(res.template && res.template.name) || '新模板'}」`)
+    const name = (res.template && res.template.name) || `${t.name || '未命名模板'} 副本`
+    notify(`已复制为「${name}」，${COPY_HINT}`, 'ok')
     await loadTemplates()
   } else {
     notify(firstIssue(res), 'bad')
@@ -146,7 +151,44 @@ async function copyPreset(p) {
   const res = await saveTemplate({ preset: p.id, name: `${p.name} 副本` })
   busy.value = ''
   if (res.ok) {
-    notify(res.detail || `已从预设「${p.name}」复制出自定义模板`)
+    const name = (res.template && res.template.name) || `${p.name} 副本`
+    notify(`已从模板库复制到「已有模板」：${name}，${COPY_HINT}`, 'ok')
+    await loadTemplates()
+  } else {
+    notify(firstIssue(res), 'bad')
+  }
+}
+
+function startRename(t) {
+  if (t.builtin) return
+  renamingId.value = t.id
+  renameText.value = t.name || ''
+}
+
+function cancelRename() {
+  renamingId.value = ''
+  renameText.value = ''
+}
+
+async function saveRename(t) {
+  const name = String(renameText.value || '').trim()
+  if (!name) {
+    notify('模板名称不能为空', 'bad')
+    return
+  }
+  const key = `rename:${t.id}`
+  if (busy.value) return
+  busy.value = key
+  const res = await saveTemplate({
+    id: t.id,
+    name,
+    blocks: JSON.parse(JSON.stringify(blocksOf(t))),
+    preset: t.preset || '',
+  })
+  busy.value = ''
+  if (res.ok) {
+    renamingId.value = ''
+    notify(`模板已改名为「${name}」`, 'ok')
     await loadTemplates()
   } else {
     notify(firstIssue(res), 'bad')
@@ -169,7 +211,7 @@ async function copyPreset(p) {
     </div>
     <div v-else class="callout info">
       <Icon name="alert" :size="16" />
-      <span>模板编辑界面正在升级（下一版开放积木编辑）。现在可以查看积木明细、预览示例效果、复制为自定义模板；已有模板照常生效。</span>
+      <span>模板编辑界面正在升级（下一版开放积木编辑）。现在可以查看积木明细、预览示例效果、复制为自定义模板并重命名；已有模板照常生效。</span>
     </div>
 
     <section class="card">
@@ -183,10 +225,24 @@ async function copyPreset(p) {
         <li v-for="t in templates" :key="t.id" class="tpl-item">
           <div class="tpl-row">
             <div class="tpl-main">
-              <div class="rule-title">
+              <div v-if="renamingId === t.id" class="rule-title tpl-rename">
+                <input
+                  v-model.trim="renameText"
+                  class="input small-input"
+                  maxlength="40"
+                  aria-label="模板名称"
+                  placeholder="给模板起个名字"
+                  @keyup.enter="saveRename(t)"
+                />
+                <button class="btn small primary" :disabled="busy === 'rename:' + t.id" @click="saveRename(t)">
+                  {{ busy === 'rename:' + t.id ? '正在保存…' : '保存' }}
+                </button>
+                <button class="btn small" :disabled="busy === 'rename:' + t.id" @click="cancelRename">取消</button>
+              </div>
+              <div v-else class="rule-title">
                 <strong>{{ t.name || '未命名模板' }}</strong>
                 <span v-if="t.builtin" class="badge b-info">内置默认</span>
-                <span v-else-if="t.preset" class="badge b-muted">预设：{{ presetName(t.preset) || t.preset }}</span>
+                <span v-else-if="t.preset" class="badge b-muted">来自预设：{{ presetName(t.preset) || t.preset }}</span>
               </div>
               <p class="rule-line">
                 <span>{{ blockCount(t) }} 个积木</span>
@@ -203,6 +259,7 @@ async function copyPreset(p) {
               <button class="btn small" :disabled="preview.loading && preview.key === 't:' + t.id" @click="previewTemplateOf(t)">
                 {{ preview.key === 't:' + t.id && !preview.loading ? '收起预览' : preview.loading && preview.key === 't:' + t.id ? '正在预览…' : '预览示例效果' }}
               </button>
+              <button v-if="!t.builtin" class="btn small" @click="startRename(t)">重命名</button>
               <button class="btn small" :disabled="!!busy" @click="copyTemplate(t)">
                 {{ busy === 'copy:t:' + t.id ? '正在复制…' : '复制为自定义模板' }}
               </button>
@@ -240,8 +297,8 @@ async function copyPreset(p) {
     <section class="card">
       <div class="card-head">
         <div>
-          <h2>预设</h2>
-          <p class="card-sub">新建模板时可以从这些预设复制一份再改；也可以先预览示例效果。</p>
+          <h2>模板库</h2>
+          <p class="card-sub">这里的预设是模板库，点「复制到已有模板」后会出现在上面的「已有模板」里（可以重命名）；也可以先预览示例效果。</p>
         </div>
       </div>
       <ul class="tpl-list">
@@ -262,7 +319,7 @@ async function copyPreset(p) {
                 {{ preview.key === 'p:' + p.id && !preview.loading ? '收起预览' : preview.loading && preview.key === 'p:' + p.id ? '正在预览…' : '预览示例效果' }}
               </button>
               <button class="btn small" :disabled="!!busy" @click="copyPreset(p)">
-                {{ busy === 'copy:p:' + p.id ? '正在复制…' : '复制为自定义模板' }}
+                {{ busy === 'copy:p:' + p.id ? '正在复制…' : '复制到已有模板' }}
               </button>
             </div>
           </div>

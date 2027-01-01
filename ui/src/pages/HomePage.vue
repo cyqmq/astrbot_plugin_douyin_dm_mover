@@ -21,11 +21,11 @@ import EventRow from '../components/EventRow.vue'
 const events = ref([])
 const busyId = ref('')
 const retryingAll = ref(false)
+const confirmAll = ref(false)
 const refreshing = ref(false)
 const openMetric = ref('')
 const range = ref('today')
 const now = ref(Date.now() / 1000)
-const pendingEl = ref(null)
 
 const status = computed(() => store.status || {})
 const acct = computed(() => status.value.account || {})
@@ -52,14 +52,6 @@ const health = computed(() => {
   }
   if (hb.value.worker_running === false) {
     return { tone: 'bad', title: '发送已暂停', sub: '发送线程没有在运行，消息会先留在队列里；可以到「账号与连接」里重新连接，或重载插件。' }
-  }
-  if (pendingItems.value.length) {
-    return {
-      tone: 'warn',
-      title: `有 ${pendingItems.value.length} 条待处理事项`,
-      sub: '在下面处理一下，处理完就会恢复正常搬运。',
-      action: 'pending',
-    }
   }
   if (!store.rules.length) {
     return {
@@ -130,13 +122,13 @@ const flowNodes = computed(() => {
       title: '今日结果',
       unit: '条',
       value: matched,
-      sub: `已送达 ${t.forwarded || 0} · 失败 ${t.failed || 0} · 部分成功 ${t.partial || 0}`,
+      sub: `已送达 ${t.forwarded || 0} · 失败 ${t.failed || 0} · 媒体失败 ${t.media_failed || 0} · 部分成功 ${t.partial || 0}`,
       tip: defs.forwarded || '',
     },
   ]
 })
 
-// 对账：收到 = 跳过 + 已送达 + 部分成功 + 发送失败 + 待出结果
+// 对账：收到 = 跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败 + 待出结果
 const reconcile = computed(() => {
   const t = metrics.value.today || {}
   const received = Number(t.received || 0)
@@ -144,8 +136,9 @@ const reconcile = computed(() => {
   const forwarded = Number(t.forwarded || 0)
   const partial = Number(t.partial || 0)
   const failed = Number(t.failed || 0)
-  const inFlight = Math.max(0, received - skipped - forwarded - partial - failed)
-  return { received, skipped, forwarded, partial, failed, inFlight, recovered: Number(t.recovered || 0) }
+  const mediaFailed = Number(t.media_failed || 0)
+  const inFlight = Math.max(0, received - skipped - forwarded - partial - failed - mediaFailed)
+  return { received, skipped, forwarded, partial, failed, mediaFailed, inFlight, recovered: Number(t.recovered || 0) }
 })
 
 // 待处理事项按类型计数：发送失败、媒体下载失败、登录失效分开显示
@@ -165,6 +158,7 @@ const METRIC_ITEMS = [
   { key: 'forwarded', label: '已送达', tone: 'ok' },
   { key: 'partial', label: '部分成功', tone: 'warn' },
   { key: 'failed', label: '发送失败', tone: 'bad' },
+  { key: 'media_failed', label: '媒体下载失败', tone: 'warn', note: '单列，不算在发送失败里' },
   { key: 'skipped', label: '已跳过', tone: 'muted' },
   { key: 'recovered', label: '断线补回', tone: 'warn', note: '仅记录，不转发' },
   { key: 'retrying', label: '等待重试', tone: 'muted', note: '此刻数量' },
@@ -202,17 +196,24 @@ const metricDetail = computed(() => {
     rows.push({ label: '其中已送达', value: cur.forwarded || 0 })
     rows.push({ label: '其中部分成功', value: cur.partial || 0 })
     rows.push({ label: '其中发送失败', value: cur.failed || 0 })
+    rows.push({ label: '其中媒体下载失败', value: cur.media_failed || 0 })
     rows.push({ label: '断线补回（不计入收到）', value: cur.recovered || 0 })
+  } else if (key === 'media_failed') {
+    rows.push({ label: '在「待处理事项」里等处理', value: cur.media_failed || 0 })
+    rows.push({ label: '记录里按「媒体失败」筛选可查', value: '' })
   }
   return { item, def: defs.value[key] || '', rows }
 })
 
 const metricNote = computed(() => {
   if (openMetric.value === 'failed') {
-    return '「发送失败」只算消息本身没发出去；媒体下载失败、登录失效等问题不算在这里，单独列在上方「待处理事项」里。'
+    return '「发送失败」只算消息本身没发出去；媒体下载失败单列在「媒体下载失败」，登录失效不算在指标里、只出现在「待处理事项」中。'
+  }
+  if (openMetric.value === 'media_failed') {
+    return '媒体下载失败的消息没能发送出去，单独计数、不算在「发送失败」里；处理进度看上方「待处理事项」，点「查看关联记录」可看原消息、会话、媒体序号和失败原因。'
   }
   if (openMetric.value === 'received') {
-    return '等待重试或还在发送中的消息，要等有结果后才会计入已送达 / 失败。断线补回只记录，不计入收到。'
+    return '收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败 + 待出结果。等待重试或还在发送中的消息，要等有结果后才会计入已送达 / 失败。断线补回只记录，不计入收到。'
   }
   if (openMetric.value === 'recovered') {
     return '断线补回的消息只记录、不转发，也不算在「收到」里。'
@@ -224,8 +225,16 @@ function toggleMetric(key) {
   openMetric.value = openMetric.value === key ? '' : key
 }
 
-function scrollToPending() {
-  if (pendingEl.value && pendingEl.value.scrollIntoView) pendingEl.value.scrollIntoView({ behavior: 'smooth', block: 'start' })
+// 首页「查看全部」：带上当前选中的指标作为记录筛选（例如点了「发送失败」再看全部，就直接筛出发送失败）
+function goRecords() {
+  const kind = METRIC_ITEMS.some((x) => x.key === openMetric.value) ? openMetric.value : ''
+  goPage('records', { recordsTab: 'activity', recordsKind: kind })
+}
+
+// 媒体下载失败 → 记录页按「媒体失败」筛选
+function onViewRecord(item) {
+  goPage('records', { recordsTab: 'activity', recordsKind: 'media_failed' })
+  notify(`已打开「媒体失败」记录，可查看 ${item && item.detail && item.detail.message_id ? `原消息 ${item.detail.message_id} ` : ''}的详情`, 'ok')
 }
 
 async function loadEvents() {
@@ -262,6 +271,7 @@ async function onRetryAll() {
   retryingAll.value = true
   const res = await retryAllPending()
   retryingAll.value = false
+  confirmAll.value = false
   notify(res.detail || (res.ok ? '已重新加入发送队列' : '批量重试没有成功'), res.ok ? 'ok' : 'bad')
   await refreshLive()
 }
@@ -328,8 +338,7 @@ watch(
             <p class="page-sub">{{ health.sub }}</p>
           </div>
           <div class="health-actions">
-            <button v-if="health.action === 'pending'" class="btn primary" @click="scrollToPending">查看待处理</button>
-            <button v-else-if="health.action === 'rules'" class="btn primary" @click="goPage('rules')">去添加规则</button>
+            <button v-if="health.action === 'rules'" class="btn primary" @click="goPage('rules')">去添加规则</button>
             <button class="btn" :disabled="refreshing" @click="manualRefresh">
               <Icon name="refresh" :size="15" /><span>{{ refreshing ? '正在刷新…' : '刷新' }}</span>
             </button>
@@ -343,16 +352,25 @@ watch(
         </div>
       </section>
 
-      <!-- 待处理事项 -->
-      <section v-if="pendingItems.length" ref="pendingEl" class="card pending-card">
-        <div class="card-head">
+      <!-- 待处理事项（首页顶部健康卡不再重复提示，只在这里集中处理） -->
+      <section v-if="pendingItems.length" class="card pending-card">
+        <div class="card-head pending-head">
           <div>
             <h2>待处理事项 <span class="badge b-warn">{{ pendingItems.length }}</span></h2>
             <p class="card-sub">{{ pendingBreakdown }}。发送失败、媒体下载失败、登录失效分开列；处理完就不再显示。</p>
           </div>
-          <button v-if="retryableCount > 1" class="btn small" :disabled="retryingAll" @click="onRetryAll">
-            {{ retryingAll ? '正在处理…' : `全部重试（${retryableCount}）` }}
-          </button>
+          <div v-if="retryableCount" class="pending-actions">
+            <template v-if="confirmAll">
+              <span class="pend-confirm-text">发送失败里有些需要先处理（例如先把机器人拉进群），没处理好可能仍会失败；媒体下载失败会重新拉取媒体。</span>
+              <button class="btn small primary" :disabled="retryingAll" @click="onRetryAll">
+                {{ retryingAll ? '正在处理…' : '确认全部重试 / 重新拉取' }}
+              </button>
+              <button class="btn small" :disabled="retryingAll" @click="confirmAll = false">取消</button>
+            </template>
+            <button v-else class="btn small" @click="confirmAll = true">
+              全部重试 / 重新拉取（{{ retryableCount }}）
+            </button>
+          </div>
         </div>
         <div class="pend-list">
           <PendingItem
@@ -364,6 +382,7 @@ watch(
             @retry="onRetry"
             @ignore="onIgnore"
             @relogin="openLogin"
+            @view="onViewRecord"
           />
         </div>
       </section>
@@ -385,7 +404,7 @@ watch(
           </li>
         </ol>
         <p class="hint flow-check">
-          对账：收到 {{ reconcile.received }} = 跳过 {{ reconcile.skipped }} + 已送达 {{ reconcile.forwarded }} + 部分成功 {{ reconcile.partial }} + 发送失败 {{ reconcile.failed }}<template v-if="reconcile.inFlight"> + 待出结果 {{ reconcile.inFlight }}</template>。断线补回 {{ reconcile.recovered }} 条只记录、不转发，不计入「收到」。
+          对账：收到 {{ reconcile.received }} = 跳过 {{ reconcile.skipped }} + 已送达 {{ reconcile.forwarded }} + 部分成功 {{ reconcile.partial }} + 发送失败 {{ reconcile.failed }} + 媒体下载失败 {{ reconcile.mediaFailed }}<template v-if="reconcile.inFlight"> + 待出结果 {{ reconcile.inFlight }}</template>。断线补回 {{ reconcile.recovered }} 条只记录、不转发，不计入「收到」；媒体下载失败单列，不算在发送失败里。
         </p>
       </section>
 
@@ -440,7 +459,7 @@ watch(
             <h2>最近动态</h2>
             <p class="card-sub">只显示重要结果；没命中规则、重复消息都归为「已跳过」。</p>
           </div>
-          <button class="btn small" @click="goPage('records')">查看全部</button>
+          <button class="btn small" @click="goRecords">{{ openMetric ? `查看全部「${metricDetail ? metricDetail.item.label : '记录'}」` : '查看全部' }}</button>
         </div>
         <p v-if="!events.length" class="empty">暂时没有动态。收到消息、已送达、发送失败都会显示在这里；断线补回只记录、不转发。</p>
         <div v-else class="ev-list">

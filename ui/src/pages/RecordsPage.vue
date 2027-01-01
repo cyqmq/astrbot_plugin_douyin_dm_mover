@@ -32,6 +32,7 @@ const FILTERS = [
   { kind: 'received', label: '收到' },
   { kind: 'forwarded', label: '已送达' },
   { kind: 'failed', label: '发送失败' },
+  { kind: 'media_failed', label: '媒体失败' },
   { kind: 'ignored', label: '已忽略' },
   { kind: 'recovered', label: '断线补回' },
   { kind: 'state', label: '状态变化' },
@@ -39,7 +40,9 @@ const FILTERS = [
 ]
 
 const tab = computed(() => (ui.recordsTab === 'logs' ? 'logs' : 'activity'))
-const kind = ref('')
+// 从首页（待处理「查看关联记录」、指标「查看全部」）跳过来时，预先选中对应筛选
+const initialKind = String(ui.recordsKind || '')
+const kind = ref(FILTERS.some((f) => f.kind === initialKind) ? initialKind : '')
 const query = ref('')
 const appliedQuery = ref('')
 const events = ref([])
@@ -59,7 +62,7 @@ const filterLabel = computed(() => (FILTERS.find((f) => f.kind === kind.value) |
 const emptyText = computed(() => {
   if (appliedQuery.value) return `没有找到包含「${appliedQuery.value}」的记录。换个关键词，或者清掉搜索再看全部。`
   if (kind.value) return `暂时没有「${filterLabel.value}」的记录。可以切换到「全部」看看其它记录。`
-  return '暂时没有记录。收到消息、已送达、发送失败、跳过都会显示在这里；如果刚装好，先登录抖音并添加一条转发规则。'
+  return '暂时没有记录。收到消息、已送达、发送失败、媒体下载失败、跳过都会显示在这里；如果刚装好，先登录抖音并添加一条转发规则。'
 })
 
 const totalCount = computed(() => Object.values(counts.value).reduce((sum, n) => sum + Number(n || 0), 0))
@@ -146,7 +149,7 @@ function fieldsOf(e) {
   const d = detailOf(e)
   const target = d.target ? targetFullTextOf(d.target) : ''
   let reason = ''
-  if (e.kind === 'failed' || e.kind === 'ignored') reason = d.error || ''
+  if (e.kind === 'failed' || e.kind === 'ignored' || e.kind === 'media_failed') reason = d.error || d.summary || ''
   else if (e.kind === 'skipped') reason = d.reason_text || d.reason || ''
   else if (e.kind === 'recovered') reason = d.reason_text || ''
   else if (e.kind === 'state') reason = d.last_error || ''
@@ -168,6 +171,15 @@ function lineFor(e) {
     if (d.target) extra.push(`目标：${targetFullTextOf(d.target)}`)
     if (d.attempts) extra.push(`尝试 ${d.attempts} 次`)
     if (d.error) extra.push(`原因：${d.error}`)
+  } else if (e.kind === 'media_failed') {
+    if (d.target) extra.push(`目标：${targetFullTextOf(d.target)}`)
+    if (d.source && (d.source.chat_name || d.source.sender_name)) {
+      extra.push(`会话：${d.source.chat_name || d.source.sender_name}`)
+    }
+    if (d.message_id) extra.push(`原消息：${d.message_id}`)
+    if (d.media_index) extra.push(`第 ${d.media_index} 个媒体`)
+    if (d.error) extra.push(`原因：${d.error}`)
+    if (d.url) extra.push(`链接：${d.url}`)
   } else if (e.kind === 'recovered') {
     extra.push('仅记录，不转发')
     if (d.reason_text) extra.push(d.reason_text)
@@ -278,6 +290,7 @@ watch(logQuery, (v) => {
 watch(kind, () => loadEvents())
 
 onMounted(() => {
+  ui.recordsKind = ''
   if (tab.value === 'logs') loadLogs()
   else loadEvents()
 })
@@ -319,9 +332,8 @@ watch(
         <form class="search-row" @submit.prevent="search">
           <div class="search-box">
             <Icon name="search" :size="15" />
-            <input v-model.trim="query" class="input" placeholder="搜索关键词（昵称、群名、原因），边打字边过滤" />
+            <input v-model.trim="query" class="input" placeholder="搜索关键词（昵称、群名、原因），边打字边过滤，按回车马上查" />
           </div>
-          <button class="btn" type="submit">搜索</button>
           <button v-if="appliedQuery" class="btn ghost" type="button" @click="clearSearch">清除</button>
         </form>
         <div class="filters-actions">
@@ -331,7 +343,13 @@ watch(
           <button class="btn small" :disabled="!canCopyExport" @click="copyResults">
             <Icon name="copy" :size="14" /><span>复制结果</span>
           </button>
-          <select v-model="exportFormat" class="input small-input" aria-label="导出格式">
+          <select
+            v-model="exportFormat"
+            class="input small-input"
+            aria-label="导出格式"
+            :disabled="!canCopyExport"
+            :title="canCopyExport ? '选择导出格式' : '没有记录可导出'"
+          >
             <option value="txt">导出为文本 .txt</option>
             <option value="csv">导出为表格 .csv</option>
           </select>
@@ -377,9 +395,8 @@ watch(
           <form class="search-row" @submit.prevent="searchLogs">
             <div class="search-box">
               <Icon name="search" :size="15" />
-              <input v-model.trim="logQuery" class="input" placeholder="搜索日志内容，边打字边过滤" />
+              <input v-model.trim="logQuery" class="input" placeholder="搜索日志内容，边打字边过滤，按回车马上查" />
             </div>
-            <button class="btn" type="submit">搜索</button>
             <button v-if="appliedLogQuery" class="btn ghost" type="button" @click="clearLogSearch">清除</button>
           </form>
         </div>

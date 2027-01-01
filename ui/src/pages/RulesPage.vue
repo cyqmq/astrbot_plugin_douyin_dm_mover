@@ -1,6 +1,8 @@
 <script setup>
 // 转发规则页（7R-2 只读列表 + 可排序、可发测试消息；完整的规则编辑抽屉在 7R-4 实现）。
 // 未登录时优先提示「先扫码登录」；规则目标统一显示「名字 + 平台 · 群聊 / 私聊 编号」。
+// 兜底规则固定最后，不能用上下箭头移动；普通规则之间可以调整顺序，但不能越过兜底。
+// 测试发送前要再确认一次（真实模式会真的发一条消息）。
 import { computed, ref } from 'vue'
 import { TYPE_LABEL, targetText } from '../shared.js'
 import {
@@ -22,6 +24,23 @@ const rules = computed(() => store.rules || [])
 const notLoggedIn = computed(() => isNotLoggedIn())
 const busy = ref('')
 const reordering = ref(false)
+const confirmKey = ref('')
+
+function isFallback(rule) {
+  return !!(rule && rule.fallback)
+}
+
+// 兜底固定最后；普通规则之间可以上下移动，但不能越过兜底规则
+function canMoveUp(i) {
+  if (reordering.value || i <= 0) return false
+  return !isFallback(rules.value[i])
+}
+
+function canMoveDown(i) {
+  if (reordering.value || i >= rules.value.length - 1) return false
+  if (isFallback(rules.value[i])) return false
+  return !isFallback(rules.value[i + 1])
+}
 
 function sourceText(rule) {
   const sources = (rule.match && rule.match.sources) || []
@@ -77,8 +96,17 @@ function targetsOf(rule) {
 
 async function move(index, delta) {
   if (reordering.value) return
+  const cur = rules.value[index]
+  if (isFallback(cur)) {
+    notify('兜底规则固定最后，不能调整顺序', 'info')
+    return
+  }
   const to = index + delta
   if (to < 0 || to >= rules.value.length) return
+  if (isFallback(rules.value[to])) {
+    notify('兜底规则固定最后，普通规则不能移到它后面', 'info')
+    return
+  }
   const next = rules.value.slice()
   const tmp = next[index]
   next[index] = next[to]
@@ -95,11 +123,22 @@ async function move(index, delta) {
   }
 }
 
-async function testSend(line) {
+function askTest(line) {
+  if (!line.testable || !line.payload || busy.value) return
+  confirmKey.value = line.key
+}
+
+function cancelTest() {
+  if (busy.value) return
+  confirmKey.value = ''
+}
+
+async function confirmTest(line) {
   if (!line.testable || !line.payload || busy.value) return
   busy.value = line.key
   const res = await testTargetSend(line.payload)
   busy.value = ''
+  confirmKey.value = ''
   notify(res.detail || (res.ok ? '测试消息已发出' : '测试消息没有发出去'), res.ok ? 'ok' : 'bad')
 }
 </script>
@@ -108,7 +147,7 @@ async function testSend(line) {
   <div class="page">
     <header class="page-head">
       <h1>转发规则</h1>
-      <p class="page-sub">按从上到下的顺序匹配；第一条对上的规则决定发到哪，都没对上就不转发。</p>
+      <p class="page-sub">按从上到下的顺序匹配；一条消息可以命中多条普通规则，命中的规则都会转发。兜底规则只在普通规则都没命中时才生效。</p>
     </header>
 
     <!-- 未登录时优先提示「先扫码登录」 -->
@@ -119,14 +158,14 @@ async function testSend(line) {
     </div>
     <div v-else class="callout info">
       <Icon name="alert" :size="16" />
-      <span>规则编辑界面正在升级（下一版开放完整的新建 / 编辑抽屉）。现在可以调整规则顺序、给目标发测试消息；完整编辑可以先用旧版插件配置页。已有规则照常生效。</span>
+      <span>规则编辑界面正在升级（下一版开放完整的新建 / 编辑抽屉）。现在可以调整规则顺序、给目标发测试消息；完整编辑请先到「AstrBot 控制台 → 插件 → 抖音消息搬运 → 配置」里的旧版配置页。已有规则照常生效。</span>
     </div>
 
     <section class="card">
       <div class="card-head">
         <div>
           <h2>已有规则 <span class="badge b-muted">{{ rules.length }}</span></h2>
-          <p class="card-sub">兜底规则只在其它规则都没命中时才使用；上下箭头调整顺序后立即生效。</p>
+          <p class="card-sub">普通规则可用上下箭头调整，兜底固定最后；顺序调整后立即生效。</p>
         </div>
       </div>
       <p v-if="!rules.length" class="empty">
@@ -157,34 +196,49 @@ async function testSend(line) {
               >{{ t.name }}（{{ t.tpl }}）</span>
             </p>
             <div v-if="targetsOf(r).length" class="rule-actions">
-              <button
-                v-for="(t, j) in targetsOf(r)"
-                :key="'t' + j"
-                class="btn small"
-                :disabled="!t.testable || busy === t.key"
-                :title="t.missing ? '目标不存在，不能测试' : !t.testable ? '目标还没填完，不能测试' : '给这个目标发一条测试消息'"
-                @click="testSend(t)"
-              >
-                <Icon name="bolt" :size="13" />
-                <span>{{ busy === t.key ? '正在发送…' : `给「${t.name.split(' · ')[0]}」发测试消息` }}</span>
-              </button>
+              <template v-for="(t, j) in targetsOf(r)" :key="'t' + j">
+                <template v-if="confirmKey === t.key">
+                  <span class="rule-confirm-text">
+                    将向「{{ t.name.split(' · ')[0] }}」发一条测试消息{{ store.preview ? '（本地预览：不会真的发出）' : '' }}
+                  </span>
+                  <button class="btn small primary" :disabled="busy === t.key" @click="confirmTest(t)">
+                    {{ busy === t.key ? '正在发送…' : '确认发送' }}
+                  </button>
+                  <button class="btn small" :disabled="busy === t.key" @click="cancelTest">取消</button>
+                </template>
+                <button
+                  v-else
+                  class="btn small"
+                  :disabled="!t.testable || busy === t.key"
+                  :title="t.missing ? '目标不存在，不能测试' : !t.testable ? '目标还没填完，不能测试' : '给这个目标发一条测试消息'"
+                  @click="askTest(t)"
+                >
+                  <Icon name="bolt" :size="13" />
+                  <span>{{ busy === t.key ? '正在发送…' : `给「${t.name.split(' · ')[0]}」发测试消息` }}</span>
+                </button>
+              </template>
             </div>
           </div>
           <div class="rule-order">
-            <button
-              class="icon-btn"
-              title="上移"
-              aria-label="上移这条规则"
-              :disabled="i === 0 || reordering"
-              @click="move(i, -1)"
-            ><Icon name="arrow" :size="15" class="up" /></button>
-            <button
-              class="icon-btn"
-              title="下移"
-              aria-label="下移这条规则"
-              :disabled="i === rules.length - 1 || reordering"
-              @click="move(i, 1)"
-            ><Icon name="arrow" :size="15" class="down" /></button>
+            <template v-if="isFallback(r)">
+              <span class="rule-lock" title="兜底规则只在其它规则都没命中时才使用，固定最后">固定最后</span>
+            </template>
+            <template v-else>
+              <button
+                class="icon-btn"
+                :title="canMoveUp(i) ? '上移' : '已经是最前面了'"
+                aria-label="上移这条规则"
+                :disabled="!canMoveUp(i)"
+                @click="move(i, -1)"
+              ><Icon name="arrow" :size="15" class="up" /></button>
+              <button
+                class="icon-btn"
+                :title="canMoveDown(i) ? '下移' : '不能移到兜底规则后面'"
+                aria-label="下移这条规则"
+                :disabled="!canMoveDown(i)"
+                @click="move(i, 1)"
+              ><Icon name="arrow" :size="15" class="down" /></button>
+            </template>
           </div>
         </li>
       </ol>
