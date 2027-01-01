@@ -1,6 +1,7 @@
 <script setup>
-// 记录页：活动记录（默认）+ 运行日志（二级）。支持筛选、搜索、复制 / 导出当前筛选结果；
-// 失败行带原因 / 目标 / 次数 / 下次重试时间与立即重试 / 忽略；断线缺口标注「仅记录，不转发」。
+// 记录页：活动记录（默认）+ 运行日志（二级）。支持筛选（带条数）、实时搜索、复制 / 导出当前筛选结果；
+// 失败行带原因 / 目标 / 次数 / 下次重试时间与立即重试 / 忽略（需确认）；断线补回标注「仅记录，不转发」；
+// 已忽略的记录可以回看，也可以撤销忽略。
 import { computed, onMounted, ref, watch } from 'vue'
 import { apiGet } from '../api.js'
 import {
@@ -17,9 +18,10 @@ import {
   notify,
   pendingForFailed,
   refreshLive,
+  restorePending,
   retryPending,
   store,
-  targetLabelByUmo,
+  targetFullTextOf,
   ui,
 } from '../store.js'
 import Icon from '../components/Icon.vue'
@@ -28,9 +30,10 @@ import EventRow from '../components/EventRow.vue'
 const FILTERS = [
   { kind: '', label: '全部' },
   { kind: 'received', label: '收到' },
-  { kind: 'forwarded', label: '已转发' },
+  { kind: 'forwarded', label: '已送达' },
   { kind: 'failed', label: '发送失败' },
-  { kind: 'recovered', label: '断线缺口' },
+  { kind: 'ignored', label: '已忽略' },
+  { kind: 'recovered', label: '断线补回' },
   { kind: 'state', label: '状态变化' },
   { kind: 'skipped', label: '未命中或跳过' },
 ]
@@ -40,9 +43,11 @@ const kind = ref('')
 const query = ref('')
 const appliedQuery = ref('')
 const events = ref([])
+const counts = ref({})
 const loading = ref(false)
 const busyId = ref('')
 const now = ref(Date.now() / 1000)
+const exportFormat = ref('txt')
 
 const logLevel = ref('ALL')
 const logQuery = ref('')
@@ -52,10 +57,17 @@ const logsLoading = ref(false)
 
 const filterLabel = computed(() => (FILTERS.find((f) => f.kind === kind.value) || FILTERS[0]).label)
 const emptyText = computed(() => {
-  if (appliedQuery.value) return `没有找到包含「${appliedQuery.value}」的记录。`
-  if (kind.value) return `暂时没有「${filterLabel.value}」的记录。`
-  return '暂时没有记录。收到消息、转发成功、失败、跳过都会显示在这里。'
+  if (appliedQuery.value) return `没有找到包含「${appliedQuery.value}」的记录。换个关键词，或者清掉搜索再看全部。`
+  if (kind.value) return `暂时没有「${filterLabel.value}」的记录。可以切换到「全部」看看其它记录。`
+  return '暂时没有记录。收到消息、已送达、发送失败、跳过都会显示在这里；如果刚装好，先登录抖音并添加一条转发规则。'
 })
+
+const totalCount = computed(() => Object.values(counts.value).reduce((sum, n) => sum + Number(n || 0), 0))
+
+function countOf(f) {
+  if (!f.kind) return totalCount.value
+  return Number(counts.value[f.kind] || 0)
+}
 
 const LOG_TONE = { DEBUG: 'muted', INFO: 'info', WARNING: 'warn', ERROR: 'bad', CRITICAL: 'bad' }
 
@@ -76,8 +88,12 @@ async function loadEvents() {
   if (appliedQuery.value) params.q = appliedQuery.value
   const res = await apiGet('activity', params)
   loading.value = false
-  if (res.ok) events.value = res.events || []
-  else notify(res.detail || '读取活动记录失败', 'bad')
+  if (res.ok) {
+    events.value = res.events || []
+    if (res.counts && typeof res.counts === 'object') counts.value = res.counts
+  } else {
+    notify(res.detail || '读取活动记录失败', 'bad')
+  }
 }
 
 function search() {
@@ -106,33 +122,82 @@ async function onIgnore(id) {
   busyId.value = id
   const res = await ignorePending(id)
   busyId.value = ''
-  notify(res.detail || (res.ok ? '已忽略' : '忽略没有成功'), res.ok ? 'ok' : 'bad')
+  notify(res.ok ? '已忽略，不再提醒；可在本页「已忽略」里撤销' : res.detail || '忽略没有成功', res.ok ? 'ok' : 'bad')
+  await refreshLive()
+  await loadEvents()
+}
+
+async function onRestore(id) {
+  if (!id || busyId.value) return
+  busyId.value = id
+  const res = await restorePending(id)
+  busyId.value = ''
+  notify(res.detail || (res.ok ? '已撤销忽略' : '撤销没有成功'), res.ok ? 'ok' : 'bad')
   await refreshLive()
   await loadEvents()
 }
 
 // ---- 复制 / 导出当前筛选结果 ----
+function detailOf(e) {
+  return e.detail && typeof e.detail === 'object' ? e.detail : {}
+}
+
+function fieldsOf(e) {
+  const d = detailOf(e)
+  const target = d.target ? targetFullTextOf(d.target) : ''
+  let reason = ''
+  if (e.kind === 'failed' || e.kind === 'ignored') reason = d.error || ''
+  else if (e.kind === 'skipped') reason = d.reason_text || d.reason || ''
+  else if (e.kind === 'recovered') reason = d.reason_text || ''
+  else if (e.kind === 'state') reason = d.last_error || ''
+  return {
+    time: fmtTime(e.ts),
+    kind: kindText(e.kind, e.kind_text),
+    summary: e.summary || '',
+    target,
+    attempts: d.attempts ? String(d.attempts) : '',
+    reason,
+  }
+}
+
 function lineFor(e) {
-  const d = e.detail && typeof e.detail === 'object' ? e.detail : {}
+  const d = detailOf(e)
   const lines = [`${fmtTime(e.ts)} [${kindText(e.kind, e.kind_text)}] ${e.summary}`]
   const extra = []
   if (e.kind === 'failed') {
-    if (d.target) extra.push(`目标：${targetLabelByUmo(d.target)}`)
+    if (d.target) extra.push(`目标：${targetFullTextOf(d.target)}`)
     if (d.attempts) extra.push(`尝试 ${d.attempts} 次`)
     if (d.error) extra.push(`原因：${d.error}`)
   } else if (e.kind === 'recovered') {
     extra.push('仅记录，不转发')
     if (d.reason_text) extra.push(d.reason_text)
     if (d.gap_seconds) extra.push(`离线约 ${fmtGap(d.gap_seconds)}`)
-    extra.push(`补回 ${Number(d.recovered || 0)} 条`)
+    extra.push(`断线补回 ${Number(d.recovered || 0)} 条`)
   } else if (e.kind === 'skipped' && (d.reason_text || d.reason)) {
     extra.push(`原因：${d.reason_text || d.reason}`)
   } else if (e.kind === 'ignored') {
-    if (d.target) extra.push(`目标：${targetLabelByUmo(d.target)}`)
+    if (d.target) extra.push(`目标：${targetFullTextOf(d.target)}`)
     if (d.error) extra.push(`原因：${d.error}`)
+  } else if (e.kind === 'forwarded' && d.target) {
+    extra.push(`目标：${targetFullTextOf(d.target)}`)
   }
   if (extra.length) lines.push(`    ${extra.join(' · ')}`)
   return lines.join('\n')
+}
+
+function csvCell(value) {
+  const text = String(value ?? '')
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
+  return text
+}
+
+function resultsCsv() {
+  const head = ['时间', '类型', '内容', '目标', '尝试次数', '原因']
+  const rows = events.value.map((e) => {
+    const f = fieldsOf(e)
+    return [f.time, f.kind, f.summary, f.target, f.attempts, f.reason].map(csvCell).join(',')
+  })
+  return `\ufeff${[head.join(','), ...rows].join('\r\n')}\r\n`
 }
 
 function resultsText() {
@@ -142,22 +207,20 @@ function resultsText() {
   return [head, ...events.value.map(lineFor)].join('\n')
 }
 
+const canCopyExport = computed(() => events.value.length > 0 && !loading.value)
+
 async function copyResults() {
-  if (!events.value.length) {
-    notify('当前筛选没有记录可以复制', 'bad')
-    return
-  }
+  if (!canCopyExport.value) return
   const ok = await copyText(resultsText())
-  notify(ok ? '已复制当前筛选结果' : '复制没有成功，请手动选中文字复制', ok ? 'ok' : 'bad')
+  notify(ok ? `已复制当前筛选结果（${events.value.length} 条）` : '复制没有成功，请手动选中文字复制', ok ? 'ok' : 'bad')
 }
 
 function exportResults() {
-  if (!events.value.length) {
-    notify('当前筛选没有记录可以导出', 'bad')
-    return
-  }
-  const ok = downloadText(`搬运记录-${stampName()}.txt`, resultsText())
-  notify(ok ? '已导出当前筛选结果' : '导出没有成功', ok ? 'ok' : 'bad')
+  if (!canCopyExport.value) return
+  const csv = exportFormat.value === 'csv'
+  const name = `搬运记录-${stampName()}.${csv ? 'csv' : 'txt'}`
+  const ok = downloadText(name, csv ? resultsCsv() : resultsText())
+  notify(ok ? `已导出当前筛选结果（${csv ? '表格 .csv' : '文本 .txt'}）` : '导出没有成功', ok ? 'ok' : 'bad')
 }
 
 // ---- 运行日志 ----
@@ -193,6 +256,25 @@ async function copyLogs() {
   notify(ok ? '日志已复制，可以直接发给作者' : '复制没有成功，请手动选中日志文字复制', ok ? 'ok' : 'bad')
 }
 
+// 搜索框边打字边过滤（停 300 毫秒后自动查），按回车马上查
+let searchTimer = null
+let logTimer = null
+watch(query, (v) => {
+  clearTimeout(searchTimer)
+  if (String(v || '').trim() === appliedQuery.value) return
+  searchTimer = setTimeout(() => {
+    appliedQuery.value = String(query.value || '').trim()
+    loadEvents()
+  }, 300)
+})
+watch(logQuery, (v) => {
+  clearTimeout(logTimer)
+  if (String(v || '').trim() === appliedLogQuery.value) return
+  logTimer = setTimeout(() => {
+    appliedLogQuery.value = String(logQuery.value || '').trim()
+    loadLogs()
+  }, 300)
+})
 watch(kind, () => loadEvents())
 
 onMounted(() => {
@@ -232,12 +314,12 @@ watch(
             class="chip"
             :class="{ on: kind === f.kind }"
             @click="kind = f.kind"
-          >{{ f.label }}</button>
+          >{{ f.label }} <span class="chip-n">{{ countOf(f) }}</span></button>
         </div>
         <form class="search-row" @submit.prevent="search">
           <div class="search-box">
             <Icon name="search" :size="15" />
-            <input v-model.trim="query" class="input" placeholder="搜索关键词（昵称、群名、原因）" />
+            <input v-model.trim="query" class="input" placeholder="搜索关键词（昵称、群名、原因），边打字边过滤" />
           </div>
           <button class="btn" type="submit">搜索</button>
           <button v-if="appliedQuery" class="btn ghost" type="button" @click="clearSearch">清除</button>
@@ -246,16 +328,27 @@ watch(
           <button class="btn small" :disabled="loading" @click="loadEvents()">
             <Icon name="refresh" :size="14" /><span>{{ loading ? '正在读取…' : '刷新' }}</span>
           </button>
-          <button class="btn small" @click="copyResults"><Icon name="copy" :size="14" /><span>复制结果</span></button>
-          <button class="btn small" @click="exportResults"><Icon name="download" :size="14" /><span>导出</span></button>
+          <button class="btn small" :disabled="!canCopyExport" @click="copyResults">
+            <Icon name="copy" :size="14" /><span>复制结果</span>
+          </button>
+          <select v-model="exportFormat" class="input small-input" aria-label="导出格式">
+            <option value="txt">导出为文本 .txt</option>
+            <option value="csv">导出为表格 .csv</option>
+          </select>
+          <button class="btn small" :disabled="!canCopyExport" @click="exportResults">
+            <Icon name="download" :size="14" /><span>导出</span>
+          </button>
         </div>
+        <p class="hint">
+          复制 / 导出的是当前筛选出的 {{ events.length }} 条：文本 .txt 每条记录一段、方便直接粘贴；表格 .csv 可用 Excel 打开（列为时间、类型、内容、目标、尝试次数、原因）。没有记录时按钮会置灰。
+        </p>
       </div>
       <p class="result-line">
         共 <strong>{{ events.length }}</strong> 条
         <template v-if="kind">（筛选：{{ filterLabel }}）</template>
         <template v-if="appliedQuery">（关键词：{{ appliedQuery }}）</template>
       </p>
-      <p v-if="!events.length" class="empty">{{ emptyText }}</p>
+      <p v-if="!events.length && !loading" class="empty">{{ emptyText }}</p>
       <div v-else class="ev-list">
         <EventRow
           v-for="(e, i) in events"
@@ -265,6 +358,7 @@ watch(
           :busy="!!busyId && busyId === pendingIdOf(e)"
           @retry="onRetry"
           @ignore="onIgnore"
+          @restore="onRestore"
         />
       </div>
     </section>
@@ -283,7 +377,7 @@ watch(
           <form class="search-row" @submit.prevent="searchLogs">
             <div class="search-box">
               <Icon name="search" :size="15" />
-              <input v-model.trim="logQuery" class="input" placeholder="搜索日志内容" />
+              <input v-model.trim="logQuery" class="input" placeholder="搜索日志内容，边打字边过滤" />
             </div>
             <button class="btn" type="submit">搜索</button>
             <button v-if="appliedLogQuery" class="btn ghost" type="button" @click="clearLogSearch">清除</button>
@@ -293,11 +387,11 @@ watch(
           <button class="btn small" :disabled="logsLoading" @click="loadLogs">
             <Icon name="refresh" :size="14" /><span>{{ logsLoading ? '正在读取…' : '刷新' }}</span>
           </button>
-          <button class="btn small" @click="copyLogs"><Icon name="copy" :size="14" /><span>复制日志</span></button>
+          <button class="btn small" :disabled="!logs.length" @click="copyLogs"><Icon name="copy" :size="14" /><span>复制日志</span></button>
         </div>
       </div>
       <p class="result-line">共 {{ logs.length }} 条 · 给排查问题用，平时看活动记录就够了</p>
-      <p v-if="!logs.length" class="empty">暂时没有日志。</p>
+      <p v-if="!logs.length" class="empty">暂时没有日志。登录抖音并收到消息后，这里会显示运行过程。</p>
       <div v-else class="log-list">
         <div v-for="(l, i) in logs" :key="i" class="log-row" :class="'l-' + String(l.level).toLowerCase()">
           <span class="log-time">{{ fmtTime(l.ts) }}</span>

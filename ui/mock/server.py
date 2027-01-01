@@ -85,17 +85,18 @@ PLATFORMS = [
 PLATFORM_NAMES = {"aiocqhttp": "NapCat", "qq_official": "QQ 官方机器人", "telegram": "Telegram"}
 
 METRIC_DEFINITIONS = {
-    "received": "实时收到的消息（不含断线补回）",
+    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败",
+    "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
-    "recovered": "断线后补回的消息，只记录不转发",
-    "skipped": "未转发并跳过的消息（没命中规则 + 重复 + 没有可发送内容）",
+    "recovered": "断线补回的消息，只记录不转发（不计入收到）",
+    "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
     "skipped_duplicate": "重复消息，已跳过",
     "skipped_no_rule": "没有规则命中，已跳过",
     "skipped_empty": "没有可发送的内容，已跳过",
-    "retrying": "正在自动重试的发送任务",
+    "retrying": "正在排队 / 等待自动重试的发送任务（此刻数量，不是今日累计）",
 }
 
 DEFAULT_BLOCKS = [
@@ -168,7 +169,7 @@ DEFAULT_SETTINGS = {
     "rate_limit_per_target_per_min": 10,
     "rate_limit_global_per_min": 30,
     "dedupe_window_seconds": 86400,
-    "retry_max_attempts": 3,
+    "retry_max_attempts": 4,
     "retry_backoff_seconds": [5, 30, 120],
     "recovery_enabled": True,
     "recovery_conversations": 50,
@@ -194,6 +195,7 @@ def _day_key(ts: float) -> str:
 def _zero_metrics() -> dict:
     return {
         "received": 0,
+        "matched": 0,
         "forwarded": 0,
         "partial": 0,
         "failed": 0,
@@ -384,6 +386,19 @@ def _initial_targets(now: float) -> list:
             "last_test_ok": None,
         },
         {
+            "id": "tgt_old_test",
+            "adapter": "aiocqhttp",
+            "kind": "group",
+            "value": "111222333",
+            "display_name": "旧测试群",
+            "remark": "",
+            "enabled": True,
+            "draft": False,
+            "default_template_id": "",
+            "last_test_at": 0.0,
+            "last_test_ok": None,
+        },
+        {
             "id": "tgt_old01",
             "adapter": "telegram",
             "kind": "group",
@@ -443,6 +458,7 @@ def initial_state() -> dict:
     # 口径：收到 = 已转发 + 部分成功 + 发送失败 + 已跳过（今日 12 = 8 + 0 + 2 + 2；总计 342 = 296 + 2 + 3 + 41）
     today = {
         "received": 12,
+        "matched": 10,
         "forwarded": 8,
         "partial": 0,
         "failed": 2,
@@ -456,6 +472,7 @@ def initial_state() -> dict:
     }
     total = {
         "received": 342,
+        "matched": 301,
         "forwarded": 296,
         "partial": 2,
         "failed": 3,
@@ -470,7 +487,7 @@ def initial_state() -> dict:
     templates = [_default_template_dict()]
     for tid, preset_id, name in (
         ("tpl_video", "video_card", "视频分享卡"),
-        ("tpl_group", "group_card", "群消息卡片"),
+        ("tpl_group", "group_card", "群消息卡"),
     ):
         tpl = _template_from_preset(preset_id, name, tid, now)
         if tpl is not None:
@@ -541,7 +558,7 @@ def initial_state() -> dict:
                 "target": "aiocqhttp:group:123456789",
                 "target_text": "通知群",
                 "error": "对方群还没有拉机器人进群",
-                "attempts": 3,
+                "attempts": 4,
                 "failure_kind": "retryable",
                 "retryable": True,
                 "ignorable": True,
@@ -555,7 +572,7 @@ def initial_state() -> dict:
                     "route_id": "r3",
                     "target": "aiocqhttp:group:123456789",
                     "error": "对方群还没有拉机器人进群",
-                    "attempts": 3,
+                    "attempts": 4,
                     "failure_kind": "retryable",
                 },
             },
@@ -597,13 +614,13 @@ def initial_state() -> dict:
                 "status": "open",
                 "status_text": "待处理",
                 "summary": "阿明 的图片消息里有一张图片下载失败：链接已过期",
-                "detail": {"message_id": "m-10", "url": "https://example.invalid/a.jpg"},
-                "retryable": False,
+                "detail": {"message_id": "m-10", "url": "https://example.invalid/a.jpg", "job_id": "job_media"},
+                "retryable": True,
                 "ignorable": True,
                 "next_retry_at": 0.0,
                 "created_at": now - 600,
                 "updated_at": now - 600,
-                "actions": ["ignore"],
+                "actions": ["retry", "ignore"],
             },
         ],
         "friends": [
@@ -636,9 +653,9 @@ def initial_state() -> dict:
             {
                 "ts": now - 42,
                 "kind": "forwarded",
-                "kind_text": "已转发",
+                "kind_text": "已送达",
                 "ok": True,
-                "summary": "消息已发到 NapCat · 群聊 · 987654321",
+                "summary": "消息已发到 福利群",
                 "detail": {"message_id": "m-7", "route_id": "r1", "target": "aiocqhttp:group:987654321", "attempts": 1},
             },
             {
@@ -661,12 +678,12 @@ def initial_state() -> dict:
                 "kind": "failed",
                 "kind_text": "发送失败",
                 "ok": False,
-                "summary": "发送失败（NapCat · 群聊 · 123456789）：对方群还没有拉机器人进群",
+                "summary": "发送失败（通知群）：对方群还没有拉机器人进群",
                 "detail": {
                     "message_id": "m-6",
                     "route_id": "r3",
                     "target": "aiocqhttp:group:123456789",
-                    "attempts": 3,
+                    "attempts": 4,
                     "error": "对方群还没有拉机器人进群",
                     "failure_kind": "retryable",
                 },
@@ -718,7 +735,7 @@ def initial_state() -> dict:
                 "kind": "failed",
                 "kind_text": "发送失败",
                 "ok": False,
-                "summary": "发送失败（NapCat · 群聊 · 987654321）：NapCat 暂时没有响应",
+                "summary": "发送失败（福利群）：NapCat 暂时没有响应",
                 "detail": {
                     "message_id": "m-9",
                     "route_id": "r1",
@@ -756,10 +773,11 @@ def initial_state() -> dict:
         ],
         "logs": [
             {"ts": now - 42, "level": "INFO", "msg": "收到私信消息 m-7，命中规则「阿明的私信 → 福利群」，已加入发送队列"},
-            {"ts": now - 42, "level": "INFO", "msg": "消息 m-7 已发到 NapCat · 群聊 · 987654321"},
-            {"ts": now - 260, "level": "WARNING", "msg": "发送失败（NapCat · 群聊 · 123456789）：对方群还没有拉机器人进群，准备第 2 次重试"},
-            {"ts": now - 270, "level": "WARNING", "msg": "发送失败（NapCat · 群聊 · 123456789）：对方群还没有拉机器人进群，准备第 3 次重试"},
-            {"ts": now - 280, "level": "ERROR", "msg": "消息 m-6 重试 3 次仍未发出，已标记为发送失败"},
+            {"ts": now - 42, "level": "INFO", "msg": "消息 m-7 已发到 福利群"},
+            {"ts": now - 260, "level": "WARNING", "msg": "发送失败（通知群）：对方群还没有拉机器人进群，准备第 2 次重试"},
+            {"ts": now - 270, "level": "WARNING", "msg": "发送失败（通知群）：对方群还没有拉机器人进群，准备第 3 次重试"},
+            {"ts": now - 280, "level": "WARNING", "msg": "发送失败（通知群）：对方群还没有拉机器人进群，准备第 4 次重试"},
+            {"ts": now - 290, "level": "ERROR", "msg": "消息 m-6 重试 3 次仍未发出，已标记为发送失败"},
             {"ts": now - 3600, "level": "WARNING", "msg": "与抖音的连接断开，正在重新连接"},
             {"ts": now - 3590, "level": "INFO", "msg": "已重新连接抖音，开始补拉离线期间的消息（只记录，不转发）"},
             {"ts": now - 3590, "level": "INFO", "msg": "补拉完成：补回 3 条消息（1 个会话）"},
@@ -816,8 +834,9 @@ class MockState:
         retrying = int(self.state["queue"].get("retrying", 0))
         today["retrying"] = retrying
         total["retrying"] = retrying
-        today["skipped"] = today.get("skipped_duplicate", 0) + today.get("skipped_no_rule", 0) + today.get("skipped_empty", 0)
-        total["skipped"] = total.get("skipped_duplicate", 0) + total.get("skipped_no_rule", 0) + total.get("skipped_empty", 0)
+        for d in (today, total):
+            d["skipped"] = d.get("skipped_duplicate", 0) + d.get("skipped_no_rule", 0) + d.get("skipped_empty", 0)
+            d["matched"] = max(0, int(d.get("received", 0)) - int(d.get("skipped", 0)))
         return {"day": _day_key(now), "today": today, "total": total, "definitions": dict(METRIC_DEFINITIONS)}
 
     def _worker_running(self) -> bool:
@@ -868,7 +887,7 @@ class MockState:
                 {
                     "ts": now,
                     "kind": "forwarded",
-                    "kind_text": "已转发",
+                    "kind_text": "已送达",
                     "ok": True,
                     "summary": f"消息已发到 {label}（重试成功）",
                     "detail": {
@@ -1293,6 +1312,23 @@ class MockState:
                     return {"ok": False, "detail": "登录失效需要重新扫码登录，不能重试", "item": None, "changed": False}
                 item = self._find_pending(iid)
                 if item is not None:
+                    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+                    if item.get("retryable") and detail.get("job_id"):
+                        self.state["pending"].remove(item)
+                        self.state["queue"]["retrying"] = int(self.state["queue"].get("retrying", 0)) + 1
+                        self.state["events"].insert(
+                            0,
+                            {
+                                "ts": _now(),
+                                "kind": "state",
+                                "kind_text": "状态变化",
+                                "ok": True,
+                                "summary": "已重新拉取媒体并重新加入队列",
+                                "detail": {"job_id": detail.get("job_id"), "message_id": detail.get("message_id", "")},
+                            },
+                        )
+                        self.state["logs"].insert(0, {"ts": _now(), "level": "INFO", "msg": "已重新拉取媒体并重新加入发送队列"})
+                        return {"ok": True, "detail": "已重新拉取媒体并重新加入发送队列，马上重试", "item": None, "changed": True}
                     return {"ok": False, "detail": "这类问题没有立即重试，请处理后忽略", "item": copy.deepcopy(item), "changed": False}
                 return {"ok": False, "detail": "找不到这条待处理事项（可能已经处理）", "item": None, "changed": False}
             item = self._find_pending(iid)
@@ -1344,6 +1380,10 @@ class MockState:
             if was_retrying:
                 self.state["queue"]["retrying"] = max(0, int(self.state["queue"].get("retrying", 0)) - 1)
             if item.get("type") == "send_failed":
+                self.state.setdefault("ignored_jobs", []).append(copy.deepcopy(item))
+            else:
+                self.state.setdefault("ignored_issues", []).append(copy.deepcopy(item))
+            if item.get("type") == "send_failed":
                 self.state["queue"]["ignored"] = int(self.state["queue"].get("ignored", 0)) + 1
                 self.state["metrics"]["today"]["ignored"] = int(self.state["metrics"]["today"].get("ignored", 0)) + 1
                 self.state["metrics"]["total"]["ignored"] = int(self.state["metrics"]["total"].get("ignored", 0)) + 1
@@ -1357,7 +1397,7 @@ class MockState:
                 }
             else:
                 summary = f"已忽略{item.get('type_text') or '问题'}：{item.get('summary', '')}"
-                detail = {"issue_id": str(iid).replace("issue:", ""), "type": item.get("type", ""), "summary": item.get("summary", "")}
+                detail = {"issue_id": iid, "type": item.get("type", ""), "summary": item.get("summary", "")}
             self.state["events"].insert(
                 0,
                 {"ts": _now(), "kind": "ignored", "kind_text": "已忽略", "ok": True, "summary": summary, "detail": detail},
@@ -1365,6 +1405,70 @@ class MockState:
             ignored = copy.deepcopy(item)
             ignored.update({"status": "ignored", "status_text": "已忽略", "retryable": False, "ignorable": False, "actions": []})
             return {"ok": True, "detail": "已忽略，不再出现在待处理里", "item": ignored, "changed": True}
+
+    def restore_pending(self, body: dict) -> dict:
+        iid = str(body.get("id") or "").strip()
+        with self.lock:
+            self._tick()
+            if iid == "login":
+                return {"ok": False, "detail": "登录失效不能撤销忽略，请重新扫码登录", "item": None, "changed": False}
+            if iid.startswith("job:"):
+                for job in self.state.get("ignored_jobs", []):
+                    if f"job:{job.get('job_id')}" == iid:
+                        item = copy.deepcopy(job)
+                        item.update({"status": "failed", "status_text": "已放弃", "retryable": True, "ignorable": True, "actions": ["retry", "ignore"]})
+                        self.state["pending"].append(item)
+                        self.state["ignored_jobs"].remove(job)
+                        self.state["queue"]["ignored"] = max(0, int(self.state["queue"].get("ignored", 0)) - 1)
+                        self.state["events"].insert(
+                            0,
+                            {
+                                "ts": _now(),
+                                "kind": "state",
+                                "kind_text": "状态变化",
+                                "ok": True,
+                                "summary": f"已撤销忽略（{item.get('target_text') or item.get('target')}）",
+                                "detail": {"job_id": job.get("job_id", ""), "target": job.get("target", "")},
+                            },
+                        )
+                        return {"ok": True, "detail": "已撤销忽略，重新出现在待处理里", "item": item, "changed": True}
+                return {"ok": False, "detail": "找不到这条记录（可能已经清理）", "item": None, "changed": False}
+            item = self._find_pending(iid)
+            if item is not None:
+                if item.get("status") != "ignored":
+                    return {"ok": True, "detail": "这条没有被忽略", "item": copy.deepcopy(item), "changed": False}
+                item.update({"status": "open", "status_text": "待处理", "retryable": bool((item.get("detail") or {}).get("job_id")), "ignorable": True, "actions": ["retry", "ignore"] if (item.get("detail") or {}).get("job_id") else ["ignore"]})
+                self.state["events"].insert(
+                    0,
+                    {
+                        "ts": _now(),
+                        "kind": "state",
+                        "kind_text": "状态变化",
+                        "ok": True,
+                        "summary": f"已撤销忽略：{item.get('type_text') or '问题'}（{item.get('summary', '')}）",
+                        "detail": {"issue_id": iid, "type": item.get("type", "")},
+                    },
+                )
+                return {"ok": True, "detail": "已撤销忽略，重新出现在待处理里", "item": copy.deepcopy(item), "changed": True}
+            for gone in self.state.get("ignored_issues", []):
+                if gone.get("id") == iid:
+                    restored = copy.deepcopy(gone)
+                    restored.update({"status": "open", "status_text": "待处理", "retryable": bool((restored.get("detail") or {}).get("job_id")), "ignorable": True, "actions": ["retry", "ignore"] if (restored.get("detail") or {}).get("job_id") else ["ignore"]})
+                    self.state["pending"].append(restored)
+                    self.state["ignored_issues"].remove(gone)
+                    self.state["events"].insert(
+                        0,
+                        {
+                            "ts": _now(),
+                            "kind": "state",
+                            "kind_text": "状态变化",
+                            "ok": True,
+                            "summary": f"已撤销忽略：{restored.get('type_text') or '问题'}（{restored.get('summary', '')}）",
+                            "detail": {"issue_id": iid, "type": restored.get("type", "")},
+                        },
+                    )
+                    return {"ok": True, "detail": "已撤销忽略，重新出现在待处理里", "item": restored, "changed": True}
+            return {"ok": False, "detail": "找不到这条记录（可能已经清理）", "item": None, "changed": False}
 
     def retry_all_pending(self) -> dict:
         with self.lock:
@@ -1418,10 +1522,10 @@ class MockState:
         limits = {
             "rate_limit_per_target_per_min": (0, 600, "每个目标每分钟条数"),
             "rate_limit_global_per_min": (0, 6000, "全局每分钟条数"),
-            "retry_max_attempts": (1, 10, "重试次数"),
-            "recovery_conversations": (1, 500, "补拉检查的会话数"),
-            "recovery_messages": (1, 500, "每个会话补拉的条数"),
-            "max_message_length": (1, 10000, "单条最大字数"),
+            "retry_max_attempts": (1, 10, "最多尝试次数（含首次）"),
+            "recovery_conversations": (1, 500, "补回检查的会话数"),
+            "recovery_messages": (1, 500, "每个会话补回的条数"),
+            "max_message_length": (1, 3500, "每条 QQ 消息最多字数"),
             "max_media_per_batch": (1, 30, "每批最多媒体数"),
         }
         issues: list[str] = []
@@ -1438,18 +1542,27 @@ class MockState:
                     if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                         issues.append("去重窗口必须是 0 或正数（秒）")
                 elif key == "retry_backoff_seconds":
-                    if not isinstance(value, list) or not value:
-                        issues.append("重试间隔必须是非空列表（秒）")
+                    if not isinstance(value, list):
+                        issues.append("重试间隔必须是列表（秒）")
                     elif any(not isinstance(x, (int, float)) or isinstance(x, bool) or x < 0 or x > 86400 for x in value):
                         issues.append("重试间隔必须是 0–86400 秒之间的数字")
                 elif key == "recovery_enabled":
                     if not isinstance(value, bool):
-                        issues.append("断线补拉开关必须是开或关")
+                        issues.append("断线补回开关必须是开或关")
                 elif key == "log_level":
                     if value not in ("DEBUG", "INFO", "WARNING", "ERROR"):
                         issues.append("日志级别必须是 DEBUG / INFO / WARNING / ERROR")
                 elif key == "alert_target" and not isinstance(value, str):
                     issues.append("告警会话必须是文本")
+            if "retry_max_attempts" in patch or "retry_backoff_seconds" in patch:
+                merged = {**known, **patch}
+                attempts = merged.get("retry_max_attempts")
+                waits = merged.get("retry_backoff_seconds")
+                if isinstance(attempts, int) and isinstance(waits, list) and len(waits) != attempts - 1:
+                    if attempts - 1 == 0:
+                        issues.append("最多尝试 1 次（含首次）表示不自动重试，重试间隔请留空")
+                    else:
+                        issues.append(f"重试间隔的个数要和尝试次数对应：最多尝试 {attempts} 次（含首次）需要 {attempts - 1} 个间隔，现在有 {len(waits)} 个")
             if issues:
                 return {"ok": False, "detail": "设置没有保存，请检查下面的问题", "issues": issues}
             known.update(copy.deepcopy(patch))
@@ -1470,6 +1583,10 @@ class MockState:
         with self.lock:
             self._tick()
             items = self.state["events"]
+        counts: dict[str, int] = {}
+        for e in items:
+            k = str(e.get("kind") or "")
+            counts[k] = counts.get(k, 0) + 1
         out = []
         for e in items:
             if kind and e["kind"] != kind:
@@ -1479,7 +1596,7 @@ class MockState:
             if q and q not in e["summary"].lower():
                 continue
             out.append(copy.deepcopy(e))
-        return {"ok": True, "events": out[:limit]}
+        return {"ok": True, "events": out[:limit], "counts": counts}
 
     def logs(self, query: dict) -> dict:
         level = (query.get("level") or "").strip().upper()
@@ -1555,13 +1672,36 @@ class MockState:
                 {
                     "ts": _now(),
                     "kind": "forwarded",
-                    "kind_text": "已转发",
+                    "kind_text": "已送达",
                     "ok": True,
                     "summary": f"测试消息已发到 {name} {kind} {value}",
                     "detail": {"message_id": "test", "route_id": "", "target": raw, "attempts": 1},
                 },
             )
         return {"ok": True, "detail": f"测试消息已发到 {name} {kind} {value}，请到那边看看收到没有。"}
+
+    def alert_test(self) -> dict:
+        with self.lock:
+            target = str(self.state["settings"].get("alert_target") or "").strip()
+            if not target:
+                return {"ok": False, "detail": "还没有选告警通知会话：先在上面选一个会话，再点「发送测试告警」"}
+            parts = target.split(":")
+            who = target
+            if len(parts) == 3:
+                name = next(
+                    (
+                        t.get("display_name")
+                        for t in self.state["targets"]
+                        if t.get("adapter") == parts[0]
+                        and t.get("kind") == ("group" if parts[1].lower().startswith("group") else "private")
+                        and str(t.get("value")) == parts[2]
+                        and t.get("display_name")
+                    ),
+                    "",
+                )
+                who = name or f"{PLATFORM_NAMES.get(parts[0], parts[0])} · {'群聊' if parts[1].lower().startswith('group') else '私聊'} {parts[2]}"
+            self.state["logs"].insert(0, {"ts": _now(), "level": "INFO", "msg": f"测试告警已发到 {who}"})
+            return {"ok": True, "detail": f"测试告警已发到 {who}，请到那边看看收到没有"}
 
     def friends(self) -> dict:
         if self.state["account"]["state"] != "online":
@@ -1703,7 +1843,9 @@ class Handler(BaseHTTPRequestHandler):
                 "templates/preview": lambda: m.preview_template(body),
                 "pending/retry": lambda: m.retry_pending(body),
                 "pending/ignore": lambda: m.ignore_pending(body),
+                "pending/restore": lambda: m.restore_pending(body),
                 "pending/retry_all": m.retry_all_pending,
+                "alert/test": m.alert_test,
             }
             fn = table.get(route)
             if fn is None:

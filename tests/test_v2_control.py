@@ -428,7 +428,7 @@ def test_service_save_settings_hot_applies(make_service):
         "rate_limit_global_per_min": 20,
         "dedupe_window_seconds": 60,
         "retry_max_attempts": 4,
-        "retry_backoff_seconds": [1, 2, 3, 4],
+        "retry_backoff_seconds": [1, 2, 3],
         "recovery_enabled": False,
         "recovery_conversations": 10,
         "recovery_messages": 20,
@@ -444,12 +444,13 @@ def test_service_save_settings_hot_applies(make_service):
     assert svc.dedupe.window() == 60
     assert source.recovery_settings[-1] == {"enabled": False, "conversations": 10, "messages": 20}
     assert logging.getLogger("douyin_mover").level == logging.DEBUG
-    # 最大字数热生效：下一条消息按新上限截断
+    # 每条消息最多字数热生效：长文字不截断（不丢内容），由发送端按上限拆成多条 QQ 消息
     svc.save_rules([route_dict()])
     source.emit(make_msg(id="c1:m1", text="很长很长的消息内容"))
     job = svc.queue.list()[0]
-    assert len(job.payload[0].text) <= 5
-    assert job.payload[0].text.endswith("…")
+    assert len(job.payload[0].text) > 5
+    assert job.payload[0].text.endswith("很长很长的消息内容")
+    assert svc._max_length() == 5
     # 存盘并读回
     assert svc.settings()["settings"]["rate_limit_global_per_min"] == 20
     assert ConfigStore(str(svc.config.data_dir)).load_settings()["log_level"] == "DEBUG"
@@ -470,7 +471,7 @@ def test_service_save_settings_rejects_invalid_and_keeps_old(make_service):
     before = svc.settings()["settings"]
     bad = svc.save_settings({"retry_max_attempts": 0})
     assert bad["ok"] is False
-    assert any("重试次数" in x for x in bad["issues"])
+    assert any("最多尝试次数" in x for x in bad["issues"])
     assert svc.settings()["settings"] == before
     assert svc.save_settings("不是字典")["ok"] is False
     assert svc.settings()["settings"] == before
@@ -742,6 +743,7 @@ def test_api_registers_all_routes():
         ("douyin_dm_mover/pending", "GET"),
         ("douyin_dm_mover/pending/retry", "POST"),
         ("douyin_dm_mover/pending/ignore", "POST"),
+        ("douyin_dm_mover/pending/restore", "POST"),
         ("douyin_dm_mover/pending/retry_all", "POST"),
         ("douyin_dm_mover/metrics", "GET"),
         ("douyin_dm_mover/settings", "GET"),
@@ -751,6 +753,7 @@ def test_api_registers_all_routes():
         ("douyin_dm_mover/logs", "GET"),
         ("douyin_dm_mover/recovery/run", "POST"),
         ("douyin_dm_mover/test/send", "POST"),
+        ("douyin_dm_mover/alert/test", "POST"),
         ("douyin_dm_mover/friends", "GET"),
         ("douyin_dm_mover/groups", "GET"),
         ("douyin_dm_mover/platforms", "GET"),

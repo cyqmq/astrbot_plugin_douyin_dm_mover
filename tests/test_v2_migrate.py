@@ -348,7 +348,7 @@ def test_convert_settings_mapping():
         "rate_limit_global_per_min": 40,
         "rate_limit_per_target_per_min": 0,  # 旧「按发送者限流」关闭 → 不限
         "retry_max_attempts": 5,
-        "retry_backoff_seconds": [1800],
+        "retry_backoff_seconds": [1800, 1800, 1800, 1800],
         "recovery_enabled": True,
         "recovery_conversations": 30,
         "recovery_messages": 20,
@@ -410,7 +410,7 @@ def test_convert_settings_disabled_switches_and_bad_values():
     assert settings["dedupe_window_seconds"] == 0
     assert settings["rate_limit_global_per_min"] == 0
     assert settings["retry_max_attempts"] == 1
-    assert settings["retry_backoff_seconds"] == [30]
+    assert settings["retry_backoff_seconds"] == []  # 不自动重试：间隔清空
     assert settings["max_media_per_batch"] == 30
     assert "log_level" not in settings
     assert "alert_target" not in settings

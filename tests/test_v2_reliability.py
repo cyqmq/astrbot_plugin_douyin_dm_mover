@@ -572,7 +572,7 @@ class TestActivityLog:
         assert ev == {
             "ts": 1000.0,
             "kind": "forwarded",
-            "kind_text": "已转发",
+            "kind_text": "已送达",
             "ok": True,
             "summary": "消息已发到 NapCat · 群聊 · 123",
             "detail": {"message_id": "c1:m1"},
@@ -644,7 +644,7 @@ class TestActivityLog:
 
     def test_kind_text_and_event_to_dict(self):
         assert kind_text("received") == "收到消息"
-        assert kind_text("forwarded") == "已转发"
+        assert kind_text("forwarded") == "已送达"
         assert kind_text("failed") == "发送失败"
         assert kind_text("recovered") == "断线补回"
         assert kind_text("state") == "状态变化"
@@ -1287,7 +1287,8 @@ class TestReliabilityEndToEnd:
 
     def test_default_settings_are_sane(self):
         settings = defaults.default_settings()
-        assert settings["retry_max_attempts"] == 3
+        # 默认：最多尝试 4 次（含首次）= 首次 + 重试 3 次，间隔 5 秒 / 30 秒 / 2 分钟
+        assert settings["retry_max_attempts"] == 4
         assert settings["retry_backoff_seconds"] == [5, 30, 120]
         assert settings["rate_limit_per_target_per_min"] == 10
         assert settings["rate_limit_global_per_min"] == 30

@@ -1,7 +1,7 @@
 // 界面共享数据：页面只调这里的函数和接口，不做业务判断。
 import { reactive } from 'vue'
 import { apiGet, apiPost, isPreview, previewMode } from './api.js'
-import { platformLabel, targetText, umoToTarget } from './shared.js'
+import { platformLabel, targetFullText, targetText, umoToTarget } from './shared.js'
 
 export const store = reactive({
   preview: isPreview(),
@@ -154,8 +154,26 @@ export function retryPending(id) {
 export function ignorePending(id) {
   return apiPost('pending/ignore', { id })
 }
+export function restorePending(id) {
+  return apiPost('pending/restore', { id })
+}
 export function retryAllPending() {
   return apiPost('pending/retry_all', {})
+}
+export function testAlert() {
+  return apiPost('alert/test', {})
+}
+export function testTargetSend(payload) {
+  return apiPost('test/send', payload || {})
+}
+export function saveRules(rules, mode = 'enable') {
+  return apiPost('rules', { rules, mode })
+}
+export function saveTemplate(template) {
+  return apiPost('templates', { template })
+}
+export function previewTemplate(payload) {
+  return apiPost('templates/preview', payload || {})
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +191,28 @@ export function targetLabelByUmo(umo) {
 
 export function targetLabelById(targetId) {
   const res = store.targets.find((x) => x.id === targetId)
-  return res ? res.label || res.display_name || res.id : ''
+  return res ? res.display_name || res.label || res.id : ''
+}
+
+// 目标键（平台:类型:编号）→ 完整叫法：名字 + 平台 / 类型 / 编号（所有页面统一用这一份）
+export function targetFullTextOf(umo) {
+  if (!umo) return ''
+  return targetFullText(store.platforms, store.targets, umo)
+}
+
+// 目标资源编号 → 完整叫法（规则里引用目标资源时用）
+export function targetFullTextById(targetId) {
+  const res = store.targets.find((x) => x.id === targetId)
+  if (!res) return ''
+  if (res.draft || !String(res.value || '').trim()) return res.display_name || res.label || res.id
+  const umo = `${res.adapter}:${res.kind === 'group' ? 'GroupMessage' : 'FriendMessage'}:${res.value}`
+  return targetFullTextOf(umo)
+}
+
+// 还没登录抖音（或登录失效）时，规则 / 模板页优先提示「先扫码登录」
+export function isNotLoggedIn() {
+  const state = String((store.status && store.status.account && store.status.account.state) || 'stopped')
+  return state === 'stopped' || state === 'needs_login'
 }
 
 export function templateName(templateId) {

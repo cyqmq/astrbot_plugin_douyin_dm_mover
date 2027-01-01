@@ -1,17 +1,19 @@
 <script setup>
-// 设置页：分组卡片 + 组标题右侧摘要 + 底部 sticky 保存栏；高级与诊断默认折叠；
-// 联动提示（重试间隔解析、去重时长、官方机器人媒体锁 1 等）。
+// 设置页：分组卡片 + 组标题右侧摘要 + 底部 sticky 保存栏；高级与诊断默认折叠（带摘要）；
+// 联动提示由当前配置实时计算：重试「最多尝试 N 次（含首次）」对应 N-1 个间隔输入框、
+// 去重时长、每条 QQ 消息最多字数（超出按换行拆成多条，不截断）、官方机器人媒体锁 1。
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { apiPost } from '../api.js'
-import { LEVEL_TEXT, describeBackoff, fmtClock, fmtGap, parseBackoff, shortDuration } from '../shared.js'
+import { LEVEL_TEXT, describeBackoff, fmtClock, fmtGap, shortDuration } from '../shared.js'
 import {
   goPage,
   hasOfficialPlatform,
+  loadSettings,
   notify,
   recoverNow,
   refreshCore,
   store,
-  targetLabelByUmo,
+  targetFullTextOf,
   ui,
 } from '../store.js'
 import Icon from '../components/Icon.vue'
@@ -21,11 +23,11 @@ const ALERT_CUSTOM = '__custom__'
 const NUM_FIELDS = {
   rate_limit_per_target_per_min: { min: 0, max: 600, label: '每个 QQ 群 / 私聊每分钟最多发几条' },
   rate_limit_global_per_min: { min: 0, max: 6000, label: '所有目标合计每分钟最多发几条' },
-  retry_max_attempts: { min: 1, max: 10, label: '发送失败最多试几次' },
+  retry_max_attempts: { min: 1, max: 10, label: '最多尝试次数（含首次）' },
   dedupe_window_seconds: { min: 0, max: null, label: '多久之内重复收到的消息只发一次（秒）' },
-  recovery_conversations: { min: 1, max: 500, label: '补拉时检查多少个会话' },
-  recovery_messages: { min: 1, max: 500, label: '每个会话最多补拉多少条' },
-  max_message_length: { min: 1, max: 10000, label: '单条消息最长字数' },
+  recovery_conversations: { min: 1, max: 500, label: '补回时检查多少个会话' },
+  recovery_messages: { min: 1, max: 500, label: '每个会话最多补回多少条' },
+  max_message_length: { min: 1, max: 3500, label: '每条 QQ 消息最多字数' },
   max_media_per_batch: { min: 1, max: 30, label: '每条 QQ 消息最多带几个图片 / 视频' },
 }
 
@@ -33,7 +35,7 @@ const form = reactive({
   rate_limit_per_target_per_min: '',
   rate_limit_global_per_min: '',
   retry_max_attempts: '',
-  retry_backoff_text: '',
+  retry_backoff: [],
   dedupe_window_seconds: '',
   max_message_length: '',
   max_media_per_batch: '',
@@ -49,7 +51,45 @@ const baseline = ref(null)
 const serverIssues = ref([])
 const saving = ref(false)
 const savedAt = ref(0)
-const diag = reactive({ recoverBusy: false, recoverText: '', recoverOk: true, migrateBusy: false, migrateText: '', report: null })
+const diag = reactive({
+  recoverBusy: false,
+  recoverText: '',
+  recoverOk: true,
+  migrateBusy: false,
+  migrateText: '',
+  report: null,
+  alertBusy: false,
+  alertText: '',
+  alertOk: true,
+})
+
+// ---------------------------------------------------------------------------
+// 重试：最多尝试 N 次（含首次）↔ N-1 个间隔
+// ---------------------------------------------------------------------------
+function attemptsNumber() {
+  const raw = String(form.retry_max_attempts ?? '').trim()
+  const n = Number(raw)
+  return raw !== '' && Number.isInteger(n) ? n : NaN
+}
+
+function alignBackoff() {
+  const n = attemptsNumber()
+  if (!Number.isInteger(n) || n < 1 || n > 10) return
+  const need = Math.max(0, n - 1)
+  const list = Array.isArray(form.retry_backoff) ? form.retry_backoff.slice(0, need) : []
+  const fill = list.length ? list[list.length - 1] : '5'
+  while (list.length < need) list.push(fill)
+  form.retry_backoff = list
+}
+
+function setBackoffAt(index, value) {
+  form.retry_backoff[index] = value
+}
+
+watch(
+  () => form.retry_max_attempts,
+  () => alignBackoff(),
+)
 
 // ---------------------------------------------------------------------------
 // 表单 ⇄ 设置
@@ -57,7 +97,7 @@ const diag = reactive({ recoverBusy: false, recoverText: '', recoverOk: true, mi
 function alertTargetText(value) {
   const v = String(value || '')
   if (!v) return '不通知'
-  return `发到 ${targetLabelByUmo(v)}`
+  return `发到 ${targetFullTextOf(v) || v}`
 }
 
 function syncAlert(value) {
@@ -80,7 +120,7 @@ const alertOptions = computed(() => {
     const value = `${t.adapter}:${t.kind === 'group' ? 'GroupMessage' : 'FriendMessage'}:${t.value}`
     if (seen.has(value)) continue
     seen.add(value)
-    out.push({ value, label: `发到 ${t.label || t.display_name || t.value}` })
+    out.push({ value, label: `发到 ${targetFullTextOf(value) || t.label || t.value}` })
   }
   const cur = baseline.value ? String(baseline.value.alert_target || '') : ''
   if (cur && !seen.has(cur)) out.push({ value: cur, label: alertTargetText(cur) })
@@ -93,7 +133,8 @@ function toForm(s) {
   form.rate_limit_per_target_per_min = String(src.rate_limit_per_target_per_min ?? '')
   form.rate_limit_global_per_min = String(src.rate_limit_global_per_min ?? '')
   form.retry_max_attempts = String(src.retry_max_attempts ?? '')
-  form.retry_backoff_text = Array.isArray(src.retry_backoff_seconds) ? src.retry_backoff_seconds.join(', ') : ''
+  form.retry_backoff = Array.isArray(src.retry_backoff_seconds) ? src.retry_backoff_seconds.map((x) => String(x)) : []
+  alignBackoff()
   form.dedupe_window_seconds = String(src.dedupe_window_seconds ?? '')
   form.max_message_length = String(src.max_message_length ?? '')
   form.max_media_per_batch = String(src.max_media_per_batch ?? '')
@@ -128,9 +169,31 @@ function buildPatch() {
     }
     patch[key] = n
   }
-  const bo = parseBackoff(form.retry_backoff_text)
-  if (bo.ok) patch.retry_backoff_seconds = bo.list
-  else issues.retry_backoff_text = `重试前等待时间：${bo.error}`
+  // 重试间隔：个数必须等于「最多尝试次数（含首次）」- 1
+  const attempts = patch.retry_max_attempts
+  if (attempts !== undefined) {
+    const need = attempts - 1
+    if (need <= 0) {
+      patch.retry_backoff_seconds = []
+    } else {
+      const rawList = Array.isArray(form.retry_backoff) ? form.retry_backoff : []
+      if (rawList.length !== need) {
+        issues.retry_backoff = `最多尝试 ${attempts} 次（含首次）需要 ${need} 个间隔，现在有 ${rawList.length} 个`
+      } else {
+        const nums = []
+        for (let i = 0; i < need; i += 1) {
+          const raw = String(rawList[i] ?? '').trim()
+          const n = Number(raw)
+          if (raw === '' || !Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 86400) {
+            issues.retry_backoff = `第 ${i + 1} 次重试前等待：请填 0 到 86400 之间的整数（秒）`
+            break
+          }
+          nums.push(n)
+        }
+        if (!issues.retry_backoff) patch.retry_backoff_seconds = nums
+      }
+    }
+  }
   patch.recovery_enabled = !!form.recovery_enabled
   patch.log_level = String(form.log_level || 'INFO')
   if (form.alertChoice === ALERT_CUSTOM) {
@@ -158,7 +221,7 @@ const dirty = computed(() => {
 const canSave = computed(() => dirty.value && !hasIssues.value && !saving.value)
 
 // ---------------------------------------------------------------------------
-// 组标题右侧摘要
+// 组标题右侧摘要（都由当前配置实时计算）
 // ---------------------------------------------------------------------------
 const sRate = computed(() => {
   const p = parsed.value.patch
@@ -168,16 +231,16 @@ const sRate = computed(() => {
 
 const sRetry = computed(() => {
   const p = parsed.value.patch
-  if (clientIssues.value.retry_max_attempts || clientIssues.value.retry_backoff_text) return '请先修正标红的项'
-  const waits = (p.retry_backoff_seconds || []).slice(0, Math.max(0, p.retry_max_attempts - 1)).map((w) => shortDuration(w))
-  if (!waits.length) return `最多试 ${p.retry_max_attempts} 次 · 失败后不自动重试`
-  return `最多试 ${p.retry_max_attempts} 次 · 间隔 ${waits.join(' / ')}`
+  if (clientIssues.value.retry_max_attempts || clientIssues.value.retry_backoff) return '请先修正标红的项'
+  const waits = (p.retry_backoff_seconds || []).map((w) => shortDuration(w))
+  if (!waits.length) return `最多尝试 ${p.retry_max_attempts} 次（含首次）· 失败后不自动重试`
+  return `最多尝试 ${p.retry_max_attempts} 次（含首次）· 间隔 ${waits.join(' / ')}`
 })
 
 const backoffHint = computed(() => {
   const p = parsed.value.patch
   if (clientIssues.value.retry_max_attempts) return { bad: true, text: clientIssues.value.retry_max_attempts }
-  if (clientIssues.value.retry_backoff_text) return { bad: true, text: clientIssues.value.retry_backoff_text }
+  if (clientIssues.value.retry_backoff) return { bad: true, text: clientIssues.value.retry_backoff }
   return { bad: false, text: describeBackoff(p.retry_max_attempts, p.retry_backoff_seconds || []) }
 })
 
@@ -205,25 +268,29 @@ const sContent = computed(() => {
     clientIssues.value.max_media_per_batch
   ) return '请先修正标红的项'
   const dedupe = p.dedupe_window_seconds === 0 ? '去重关闭' : `去重 ${shortDuration(p.dedupe_window_seconds)}`
-  return `${dedupe} · 最长 ${p.max_message_length} 字 · 每批 ${p.max_media_per_batch} 个媒体`
+  const media = official.value ? `每批 ${p.max_media_per_batch} 个媒体（官方机器人固定 1）` : `每批 ${p.max_media_per_batch} 个媒体`
+  return `${dedupe} · 每条最多 ${p.max_message_length} 字（超出拆成多条） · ${media}`
 })
 
 const sRecovery = computed(() => {
   const p = parsed.value.patch
   if (clientIssues.value.recovery_conversations || clientIssues.value.recovery_messages) return '请先修正标红的项'
-  if (!form.recovery_enabled) return '已关闭（断线后不补拉）'
-  return `已开启 · 检查 ${p.recovery_conversations} 个会话 · 每个 ${p.recovery_messages} 条`
+  if (!form.recovery_enabled) return '已关闭（断线后不补回）'
+  return `已开启 · 检查 ${p.recovery_conversations} 个会话 · 每个 ${p.recovery_messages} 条（仅记录，不转发）`
 })
 
 const sAlert = computed(() => {
   if (form.alertChoice === ALERT_CUSTOM) {
     const v = String(form.alertCustom || '').trim()
-    return v ? `发到 ${targetLabelByUmo(v)}` : '请填写会话'
+    return v ? `发到 ${targetFullTextOf(v) || v}` : '请填写会话'
   }
   return alertTargetText(form.alertChoice)
 })
 
-const sDiag = computed(() => `日志：${LEVEL_TEXT[form.log_level] || form.log_level}`)
+const sDiag = computed(() => {
+  const alert = form.alertChoice ? '已配置' : '不通知'
+  return `日志：${LEVEL_TEXT[form.log_level] || form.log_level} · 告警：${alert}`
+})
 
 const alertFormatWarn = computed(() => {
   if (form.alertChoice !== ALERT_CUSTOM) return ''
@@ -233,6 +300,12 @@ const alertFormatWarn = computed(() => {
     return '格式看起来不对：应写成「平台:群:群号」或「平台:私聊:QQ号」，例如 aiocqhttp:GroupMessage:123456'
   }
   return ''
+})
+
+const canTestAlert = computed(() => {
+  if (diag.alertBusy) return false
+  if (form.alertChoice === ALERT_CUSTOM) return !!String(form.alertCustom || '').trim() && !alertFormatWarn.value
+  return !!form.alertChoice
 })
 
 // ---------------------------------------------------------------------------
@@ -248,12 +321,11 @@ const barTitle = computed(() => {
   if (hasIssues.value) return '有未保存的更改，请先修正标红的项'
   if (dirty.value) return '有未保存的更改'
   if (savedAt.value) return `已保存，${fmtClock(savedAt.value / 1000)} 已生效`
-  return '已保存'
+  return '没有需要保存的更改'
 })
 const barHint = computed(() => {
   if (dirty.value && !hasIssues.value) return '保存后立即生效，不用重载插件。'
   if (hasIssues.value) return '改好后就能保存。'
-  if (savedAt.value) return '与当前生效的设置一致。'
   return '与当前生效的设置一致。'
 })
 
@@ -265,7 +337,7 @@ async function save() {
   saving.value = false
   if (res.ok) {
     notify(res.detail || '设置已保存并立即生效')
-    await store.loadSettings()
+    await loadSettings()
     savedAt.value = Date.now()
   } else {
     serverIssues.value = res.issues && res.issues.length ? res.issues : [res.detail || '设置没有保存成功']
@@ -291,7 +363,7 @@ async function runRecover() {
   const res = await recoverNow()
   diag.recoverBusy = false
   diag.recoverOk = !!res.ok
-  diag.recoverText = res.detail || (res.ok ? '补拉完成（只记录，不转发）' : '补拉没有完成，请稍后再试')
+  diag.recoverText = res.detail || (res.ok ? '断线补回完成（只记录，不转发）' : '断线补回没有完成，请稍后再试')
   notify(diag.recoverText, res.ok ? 'ok' : 'bad')
   store.tick += 1
 }
@@ -308,6 +380,17 @@ async function runMigrate() {
     await refreshCore()
     savedAt.value = Date.now()
   }
+}
+
+async function runAlertTest() {
+  if (!canTestAlert.value) return
+  diag.alertBusy = true
+  diag.alertText = ''
+  const res = await apiPost('alert/test', {})
+  diag.alertBusy = false
+  diag.alertOk = !!res.ok
+  diag.alertText = res.detail || (res.ok ? '测试告警已发出' : '测试告警没有发出去')
+  notify(diag.alertText, res.ok ? 'ok' : 'bad')
 }
 
 const reportWarnings = computed(() => {
@@ -333,7 +416,7 @@ onMounted(syncFromStore)
   <div class="page">
     <header class="page-head">
       <h1>设置</h1>
-      <p class="page-sub">改完点最下面的「保存并生效」，不用重载插件。</p>
+      <p class="page-sub">改完点最下面的「保存并生效」，不用重载插件；没有改动时保存按钮会置灰。</p>
     </header>
 
     <!-- 发送频率 -->
@@ -373,25 +456,47 @@ onMounted(syncFromStore)
         <h2>失败重试</h2>
         <span class="set-sum">{{ sRetry }}</span>
       </div>
-      <p class="set-desc">发送失败时自动再试几次；都用完还没发出去，会出现在首页的「待处理事项」里，可以手动重试或忽略。</p>
+      <p class="set-desc">发送失败时自动再试几次；都试完还没发出去，会出现在首页的「待处理事项」里，可以手动重试或忽略。</p>
       <div class="field-row">
-        <label for="set-retry-max">发送失败最多试几次</label>
+        <label for="set-retry-max">最多尝试几次（含首次）</label>
         <div class="field-ctl">
           <div class="input-unit">
             <input id="set-retry-max" v-model="form.retry_max_attempts" class="input" type="number" min="1" max="10" inputmode="numeric" />
-            <span>次（含第一次）</span>
+            <span>次（含首次）</span>
           </div>
-          <p class="hint">填 1 表示失败后不自动重试，直接记为发送失败</p>
+          <p class="hint">填 1 表示失败后不自动重试；填 4 表示首次失败后再试 3 次</p>
           <p v-if="clientIssues.retry_max_attempts" class="field-err">{{ clientIssues.retry_max_attempts }}</p>
         </div>
       </div>
-      <div class="field-row">
-        <label for="set-backoff">每次重试前等多久（秒）</label>
+      <div v-if="Number(form.retry_max_attempts) > 1" class="field-row">
+        <label>每次重试前等多久（秒）</label>
         <div class="field-ctl">
-          <input id="set-backoff" v-model.trim="form.retry_backoff_text" class="input" placeholder="例如 5, 30, 120" />
-          <p class="hint">用逗号隔开；最多用到「次数 − 1」个数字</p>
-          <p v-if="clientIssues.retry_backoff_text" class="field-err">{{ clientIssues.retry_backoff_text }}</p>
+          <div class="backoff-list">
+            <div v-for="(_, i) in form.retry_backoff" :key="i" class="backoff-item">
+              <span class="backoff-label">第 {{ i + 1 }} 次失败后</span>
+              <div class="input-unit">
+                <input
+                  :id="'set-backoff-' + i"
+                  :value="form.retry_backoff[i]"
+                  class="input"
+                  type="number"
+                  min="0"
+                  max="86400"
+                  inputmode="numeric"
+                  :aria-label="`第 ${i + 1} 次重试前等待秒数`"
+                  @input="setBackoffAt(i, $event.target.value)"
+                />
+                <span>秒</span>
+              </div>
+            </div>
+          </div>
+          <p class="hint">间隔个数自动跟「最多尝试几次」对应：N 次尝试配 N − 1 个间隔（最后一次失败后不再重试）</p>
+          <p v-if="clientIssues.retry_backoff" class="field-err">{{ clientIssues.retry_backoff }}</p>
         </div>
+      </div>
+      <div v-else class="callout small info">
+        <Icon name="bolt" :size="16" />
+        <span>最多尝试 1 次（含首次）：失败后不自动重试，直接记为发送失败，不需要填间隔。</span>
       </div>
       <div class="callout" :class="backoffHint.bad ? 'bad' : 'info'">
         <Icon :name="backoffHint.bad ? 'alert' : 'bolt'" :size="16" />
@@ -405,7 +510,7 @@ onMounted(syncFromStore)
         <h2>消息内容</h2>
         <span class="set-sum">{{ sContent }}</span>
       </div>
-      <p class="set-desc">去重、字数上限和每条消息带的媒体数量。</p>
+      <p class="set-desc">去重、每条 QQ 消息的字数上限和每条消息带的媒体数量。</p>
       <div class="field-row">
         <label for="set-dedupe">多久之内重复收到的消息只发一次（秒）</label>
         <div class="field-ctl">
@@ -423,45 +528,48 @@ onMounted(syncFromStore)
         </div>
       </div>
       <div class="field-row">
-        <label for="set-maxlen">单条消息最长字数</label>
+        <label for="set-maxlen">每条 QQ 消息最多多少字</label>
         <div class="field-ctl">
           <div class="input-unit">
-            <input id="set-maxlen" v-model="form.max_message_length" class="input" type="number" min="1" max="10000" inputmode="numeric" />
+            <input id="set-maxlen" v-model="form.max_message_length" class="input" type="number" min="1" max="3500" inputmode="numeric" />
             <span>字</span>
           </div>
-          <p class="hint">太长的消息会按这个字数截断，默认 1000</p>
+          <p class="hint">超过这个字数会按换行拆成多条 QQ 消息发送，不会截断、不丢内容；默认 1000，最多 3500 字（QQ 单条消息安全线）</p>
           <p v-if="clientIssues.max_message_length" class="field-err">{{ clientIssues.max_message_length }}</p>
         </div>
       </div>
       <div class="field-row">
         <label for="set-media">
           每条 QQ 消息最多带几个图片 / 视频
-          <span v-if="mediaWarn" class="badge b-warn">官方机器人仍锁 1</span>
+          <span v-if="official" class="badge b-warn">官方机器人固定 1</span>
         </label>
         <div class="field-ctl">
           <div class="input-unit">
             <input id="set-media" v-model="form.max_media_per_batch" class="input" type="number" min="1" max="30" inputmode="numeric" />
             <span>个</span>
           </div>
-          <p class="hint">图集、多图消息会按这个数量分批送；默认 9</p>
+          <p class="hint">
+            图集、多图消息会按这个数量分批送；默认 9。
+            <template v-if="official">这项只对 NapCat 等其它平台生效：QQ 官方机器人每条消息固定最多 1 个媒体，由系统锁定，不受这里影响。</template>
+          </p>
           <p v-if="clientIssues.max_media_per_batch" class="field-err">{{ clientIssues.max_media_per_batch }}</p>
         </div>
       </div>
       <div v-if="official" class="callout" :class="mediaWarn ? 'warn' : 'info'">
         <Icon name="alert" :size="16" />
-        <span>当前有 QQ 官方机器人平台：它每条消息固定最多 1 个媒体，不受这项影响{{ mediaWarn ? '（这里填的数字只对 NapCat 等其它平台生效）' : '' }}。</span>
+        <span>当前有 QQ 官方机器人平台：它每条消息固定最多 1 个媒体，不受这项影响{{ mediaWarn ? `（这里填的 ${form.max_media_per_batch} 只对 NapCat 等其它平台生效）` : '' }}。</span>
       </div>
     </section>
 
-    <!-- 断线补拉 -->
+    <!-- 断线补回 -->
     <section class="card set-group">
       <div class="set-head">
-        <h2>断线补拉</h2>
+        <h2>断线补回</h2>
         <span class="set-sum">{{ sRecovery }}</span>
       </div>
-      <p class="set-desc">断线重连后补拉漏掉的消息；补拉回来的消息只记录在「记录 → 断线缺口」里，不会转发，避免重复刷屏。</p>
+      <p class="set-desc">断线重连后补回漏掉的消息；补回的消息只记录在「记录 → 断线补回」里，不会转发，也不计入「收到」，避免重复刷屏。</p>
       <div class="field-row">
-        <label for="set-recovery-on">断线重连后自动补拉漏掉的消息</label>
+        <label for="set-recovery-on">断线重连后自动补回漏掉的消息</label>
         <div class="field-ctl">
           <label class="switch">
             <input id="set-recovery-on" v-model="form.recovery_enabled" type="checkbox" />
@@ -472,10 +580,10 @@ onMounted(syncFromStore)
         </div>
       </div>
       <div class="field-row" :class="{ dim: !form.recovery_enabled }">
-        <label for="set-rec-conv">补拉时检查多少个会话</label>
+        <label for="set-rec-conv">补回时检查多少个会话</label>
         <div class="field-ctl">
           <div class="input-unit">
-            <input id="set-rec-conv" v-model="form.recovery_conversations" class="input" type="number" min="1" max="500" inputmode="numeric" />
+            <input id="set-rec-conv" v-model="form.recovery_conversations" class="input" type="number" min="1" max="500" inputmode="numeric" :disabled="!form.recovery_enabled" />
             <span>个</span>
           </div>
           <p class="hint">默认 50；越多越慢</p>
@@ -483,10 +591,10 @@ onMounted(syncFromStore)
         </div>
       </div>
       <div class="field-row" :class="{ dim: !form.recovery_enabled }">
-        <label for="set-rec-msg">每个会话最多补拉多少条</label>
+        <label for="set-rec-msg">每个会话最多补回多少条</label>
         <div class="field-ctl">
           <div class="input-unit">
-            <input id="set-rec-msg" v-model="form.recovery_messages" class="input" type="number" min="1" max="500" inputmode="numeric" />
+            <input id="set-rec-msg" v-model="form.recovery_messages" class="input" type="number" min="1" max="500" inputmode="numeric" :disabled="!form.recovery_enabled" />
             <span>条</span>
           </div>
           <p class="hint">默认 50</p>
@@ -513,7 +621,13 @@ onMounted(syncFromStore)
             <p v-if="alertFormatWarn" class="field-warn">{{ alertFormatWarn }}</p>
           </template>
           <p v-if="clientIssues.alert" class="field-err">{{ clientIssues.alert }}</p>
-          <p class="hint">不通知就选「不通知」；想先测试能不能收到，可以到「转发规则」里给目标发一条测试消息。</p>
+          <p class="hint">不通知就选「不通知」。改好会话并保存后，可以点「发送测试告警」确认那边能不能收到（测试告警会发到已保存的会话）。</p>
+          <div class="quick-row">
+            <button type="button" class="btn small" :disabled="!canTestAlert" @click="runAlertTest">
+              {{ diag.alertBusy ? '正在发送…' : '发送测试告警' }}
+            </button>
+          </div>
+          <p v-if="diag.alertText" class="result" :class="{ bad: !diag.alertOk }">{{ diag.alertText }}</p>
         </div>
       </div>
     </section>
@@ -523,7 +637,7 @@ onMounted(syncFromStore)
       <summary class="set-head fold-head">
         <div>
           <h2>高级与诊断</h2>
-          <p class="set-desc">日志详细程度、立即补拉、重新转换旧数据。平时不用动。</p>
+          <p class="set-desc">日志详细程度、立即补回、重新转换旧数据、发送测试告警。平时不用动。</p>
         </div>
         <span class="set-sum">{{ sDiag }}</span>
       </summary>
@@ -544,12 +658,21 @@ onMounted(syncFromStore)
 
         <div class="diag-row">
           <div>
-            <strong>立即补拉一次</strong>
+            <strong>立即补回一次</strong>
             <p class="hint">断线期间漏掉的消息只补记录、不转发。</p>
           </div>
-          <button class="btn" :disabled="diag.recoverBusy" @click="runRecover">{{ diag.recoverBusy ? '正在补拉…' : '立即补拉' }}</button>
+          <button class="btn" :disabled="diag.recoverBusy" @click="runRecover">{{ diag.recoverBusy ? '正在补回…' : '立即补回' }}</button>
         </div>
         <p v-if="diag.recoverText" class="result" :class="{ bad: !diag.recoverOk }">{{ diag.recoverText }}</p>
+
+        <div class="diag-row">
+          <div>
+            <strong>发送测试告警</strong>
+            <p class="hint">发到已保存的告警会话；用来确认告警通道是否正常。</p>
+          </div>
+          <button class="btn" :disabled="!canTestAlert" @click="runAlertTest">{{ diag.alertBusy ? '正在发送…' : '发送测试告警' }}</button>
+        </div>
+        <p v-if="diag.alertText" class="result" :class="{ bad: !diag.alertOk }">{{ diag.alertText }}</p>
 
         <div class="diag-row">
           <div>
@@ -596,7 +719,9 @@ onMounted(syncFromStore)
       </div>
       <div class="savebar-actions">
         <button v-if="dirty" class="btn" :disabled="saving" @click="discard">放弃更改</button>
-        <button class="btn primary" :disabled="!canSave" @click="save">{{ saving ? '正在保存…' : '保存并生效' }}</button>
+        <button class="btn" :class="{ primary: dirty }" :disabled="!canSave" @click="save">
+          {{ saving ? '正在保存…' : dirty ? '保存并生效' : '已保存' }}
+        </button>
       </div>
     </div>
   </div>

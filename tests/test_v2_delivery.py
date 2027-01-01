@@ -605,6 +605,18 @@ class TestAstrBotSink:
         rejoined = "\n".join([chains[0][0].text] + [p.text for c in chains[1:] for p in c])
         assert rejoined.replace("\n", "") == "第一行第二行第三行很长很长"
 
+    def test_text_limit_follows_settings_and_safety_line(self):
+        # 「每条 QQ 消息最多字数」每次现取（改设置立即生效），且永远不超过单条安全线 3500 字
+        ctx = SinkContext()
+        limit = {"n": 10}
+        sink = AstrBotQqSink(ctx, max_text_per_message=lambda: limit["n"])
+        assert len(sink.build_chains(RenderedMessage(text="字" * 25))) == 3
+        limit["n"] = 5000
+        assert sink._max_text_now() == 3500
+        assert len(sink.build_chains(RenderedMessage(text="字" * 4000))) == 2
+        limit["n"] = 0
+        assert sink._max_text_now() == 3500
+
     def test_split_text_edges(self):
         assert split_text("", 10) == []
         assert split_text("short", 10) == ["short"]
@@ -716,6 +728,7 @@ class TestPipelineEndToEnd:
         assert [t.target_id for t, _ in sink.sent] == ["123", "456"]
 
     def test_routes_and_max_length_can_be_hot_swapped(self, queue):
+        # 长文字不截断（不丢内容）：最多字数只决定发送端拆成几条 QQ 消息，所以两条任务正文都完整保留
         current = {"routes": [make_route(targets=[GROUP])], "max_length": 1000}
         pipeline = Pipeline(queue, lambda: current["routes"], max_length=lambda: current["max_length"])
         pipeline.handle(make_msg(id="c1:m1", text="x" * 50))
@@ -725,9 +738,9 @@ class TestPipelineEndToEnd:
         jobs = {j.message_id: j for j in queue.list()}
         assert jobs["c1:m1"].target == GROUP
         assert jobs["c1:m1"].route_id == "r1"
-        assert len(jobs["c1:m1"].payload[0].text) > 20
         assert jobs["c1:m2"].target == GROUP2
-        assert len(jobs["c1:m2"].payload[0].text) == 20
+        assert jobs["c1:m2"].payload[0].text.endswith("x" * 50)
+        assert pipeline._max_length_now() == 20
 
     def test_group_message_format_and_kinds(self, queue):
         routes = [make_route(targets=[GROUP])]

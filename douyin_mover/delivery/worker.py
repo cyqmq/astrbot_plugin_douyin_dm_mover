@@ -42,7 +42,7 @@ ResultCallback = Callable[[DeliveryJob, bool, str], None]
 RecoveredCallback = Callable[[TargetRef, int], None]
 SettingsSource = dict[str, Any] | Callable[[], dict[str, Any]] | None
 
-_DEFAULT_MAX_ATTEMPTS = 3
+_DEFAULT_MAX_ATTEMPTS = 4
 _PRUNE_EVERY = 200
 
 
@@ -160,7 +160,7 @@ class DeliveryWorker:
         return value if isinstance(value, dict) else {}
 
     def _retry_plan(self, attempts_made: int) -> tuple[bool, float]:
-        """失败 attempts_made 次后：还要不要重试、下次前等几秒。设置读不到时用默认（3 次）。"""
+        """失败 attempts_made 次后：还要不要重试、下次前等几秒。设置读不到时用默认（共 4 次尝试）。"""
         settings = self._settings_now()
         try:
             max_attempts = max(1, int(settings.get("retry_max_attempts", _DEFAULT_MAX_ATTEMPTS)))

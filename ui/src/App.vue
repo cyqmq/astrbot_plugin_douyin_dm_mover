@@ -27,6 +27,8 @@ const PAGES = {
   settings: SettingsPage,
 }
 const currentPage = computed(() => PAGES[ui.page] || HomePage)
+// 本地预览横幅：小胶囊，可关闭（只是提示，不影响页面功能）
+const previewHidden = ref(false)
 
 // ---------------------------------------------------------------------------
 // 主题
@@ -191,7 +193,12 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="main">
-      <div v-if="store.preview" class="preview-bar">本地预览 · {{ store.previewKind === 'empty' ? '空数据' : '假数据' }}（仅用于看界面，不会发真实消息）</div>
+      <div v-if="store.preview && !previewHidden" class="preview-bar">
+        <span>本地预览 · {{ store.previewKind === 'empty' ? '空数据' : '假数据' }}（不会发真实消息）</span>
+        <button class="preview-close" type="button" aria-label="关闭预览提示" title="关闭提示" @click="previewHidden = true">
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
       <div v-if="store.loadError" class="callout bad">
         <Icon name="alert" :size="16" />
         <span>{{ store.loadError }}</span>

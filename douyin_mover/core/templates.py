@@ -636,7 +636,7 @@ def validate_template(
                     block_id="",
                     severity="warning",
                     code="text_too_long",
-                    message=f"模板渲染后的文字约 {len(rendered.text)} 字，超过单条上限 {max_length} 字，发送时会按换行拆成多条",
+                    message=f"模板渲染后的文字约 {len(rendered.text)} 字，超过每条 QQ 消息上限 {max_length} 字，发送时会按换行拆成多条（内容不会丢）",
                     expected=f"≤ {max_length} 字",
                 )
             )
@@ -723,12 +723,6 @@ def _headline(ctx: dict[str, str], msg: IncomingMessage) -> str:
     return f"[{SOURCE_LABEL}] {peer} · {when}"
 
 
-def _truncate(text: str, limit: int) -> str:
-    if limit and limit > 0 and len(text) > limit:
-        return text[: max(0, limit - 1)] + "…"
-    return text
-
-
 def _collect_media(msg: IncomingMessage, kind: str) -> list[Media]:
     out: list[Media] = []
     for m in msg.media:
@@ -753,6 +747,9 @@ def render_template(
 
     include_all_media=True 时（内置默认模板用）：消息里的图片 / 表情 / 视频全部附上，
     等价于 2.0 之前「固定格式」的行为；自定义模板则按模板里的图片 / 视频积木决定。
+
+    长文字不截断（不丢内容）：发送端按「每条 QQ 消息最多字数」和换行拆成多条发出；
+    max_length 参数保留只为兼容旧调用和模板校验提示，不再用来截断文字。
     """
     blocks, _name, builtin = _blocks_of(tpl)
     ctx = message_context(msg)
@@ -855,7 +852,7 @@ def render_template(
     text = "\n".join(lines).strip("\n")
     if not text.strip() and not media:
         return None
-    return RenderedMessage(text=_truncate(text, max_length), media=media)
+    return RenderedMessage(text=text, media=media)
 
 
 def sample_message() -> IncomingMessage:

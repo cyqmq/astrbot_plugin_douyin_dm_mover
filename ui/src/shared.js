@@ -20,14 +20,14 @@ export const TYPE_LABEL = Object.fromEntries(TYPES.map((t) => [t.key, t.label]))
 
 export const LEVEL_TEXT = { DEBUG: '详细', INFO: '正常', WARNING: '警告', ERROR: '错误', CRITICAL: '严重' }
 
-// 活动类型在界面上的叫法（接口里的 kind_text 是「断线补回」，记录页筛选项按设计叫「断线缺口」）
+// 活动类型在界面上的叫法（与接口 kind_text 一致：已送达 / 断线补回）
 export const KIND_TEXT = {
   received: '收到',
-  forwarded: '已转发',
+  forwarded: '已送达',
   failed: '发送失败',
   skipped: '已跳过',
   ignored: '已忽略',
-  recovered: '断线缺口',
+  recovered: '断线补回',
   state: '状态变化',
 }
 
@@ -89,6 +89,36 @@ export function targetLabelOf(platforms, targets, umo) {
   )
   if (res) return res.display_name || res.label || targetText(platforms, t)
   return targetText(platforms, t)
+}
+
+// 目标键 → 完整叫法：名字 + 平台 / 类型 / 编号，例如「福利群 · NapCat（QQ）· 群聊 987654321」
+// 找不到名字时只显示「NapCat（QQ）· 群聊 111222333」。所有页面都用这一份，排查时不会对不上号。
+export function targetFullText(platforms, targets, umo) {
+  const t = typeof umo === 'string' ? umoToTarget(umo) : umo
+  if (!t) return String(umo || '')
+  const res = (targets || []).find(
+    (x) => x.adapter === t.adapter_id && x.kind === t.kind && String(x.value) === String(t.target_id),
+  )
+  const name = res ? res.display_name || '' : ''
+  const label = platformLabel(platforms, t.adapter_id)
+  const sep = label.endsWith('）') ? '' : ' '
+  const kindText = t.kind === 'group' ? '群聊' : '私聊'
+  const detail = `${label}${sep}· ${kindText} ${t.target_id}`
+  return name ? `${name} · ${detail}` : detail
+}
+
+// 发送失败后点「立即重试」前的提醒：先解决原因，再点重试
+export function retryHint(error, failureKind) {
+  const kind = String(failureKind || '')
+  const text = String(error || '')
+  if (kind === 'retryable') {
+    if (/拉|进群|入群|不在群|未加入/.test(text)) return '先把机器人拉进这个群，再点「立即重试」'
+    if (/不存在/.test(text)) return '先确认群号是否正确，改好后再点「立即重试」'
+    if (/平台|找不到/.test(text)) return '先检查 AstrBot 里的 QQ 平台是否在线，再点「立即重试」'
+    return '先把上面的原因处理好，再点「立即重试」'
+  }
+  if (kind === 'uncertain') return '不确定上次是否已经送达，再点会重新发一次'
+  return ''
 }
 
 // ---------------------------------------------------------------------------
@@ -168,18 +198,16 @@ export function parseBackoff(text) {
   return { ok: true, list: nums.map((n) => Math.round(n)) }
 }
 
-// 联动提示：按「最多试几次 + 每次重试前等多久」说明实际的重试节奏
+// 联动提示：按「最多尝试几次（含首次）+ 每次重试前等多久」说明实际的重试节奏
 export function describeBackoff(attempts, list) {
   const max = Number(attempts)
   if (!Number.isFinite(max) || max < 1) return ''
-  if (max === 1) return '失败后不自动重试，直接记为发送失败'
-  const waits = []
-  for (let i = 0; i < max - 1; i += 1) {
-    if (i < list.length) waits.push(shortDuration(list[i]))
-  }
-  if (!waits.length) return '失败后不自动重试，直接记为发送失败'
-  const steps = waits.map((w, i) => `第 ${i + 1} 次失败后等 ${w}`).join('，')
-  return `最多试 ${max} 次：${steps}；之后不再重试，记为发送失败`
+  if (max === 1) return '最多尝试 1 次（含首次）：失败后不自动重试，直接记为发送失败'
+  const waits = (Array.isArray(list) ? list : []).slice(0, max - 1).map((w) => shortDuration(w))
+  if (!waits.length) return '最多尝试 1 次（含首次）：失败后不自动重试，直接记为发送失败'
+  const steps = waits.map((w, i) => `第 ${i + 1} 次失败后等 ${w}再试`).join('，')
+  const tail = waits.length === max - 1 ? '之后不再重试，记为发送失败' : `最多再试 ${waits.length} 次，之后记为发送失败`
+  return `最多尝试 ${max} 次（含首次）：${steps}；${tail}`
 }
 
 // ---------------------------------------------------------------------------

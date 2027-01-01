@@ -836,7 +836,7 @@ def convert_settings(
 
     # 内容
     if "max_message_length" in legacy:
-        out["max_message_length"] = _clamp_int(legacy["max_message_length"], 1, 10000, 1000)
+        out["max_message_length"] = _clamp_int(legacy["max_message_length"], 1, 3500, 1000)
     if "max_media_per_batch" in legacy:
         n = _clamp_int(legacy["max_media_per_batch"], 0, 1000, 9)
         if n == 0:
@@ -860,6 +860,14 @@ def convert_settings(
                 warnings.append(f"告警目标「{raw_alert}」无法识别，已留空。")
             else:
                 out["alert_target"] = umo_of(ref)
+
+    # 重试间隔个数要和「最多尝试次数（含首次）」对应：旧的单一间隔按次数补齐
+    if "retry_max_attempts" in out or "retry_backoff_seconds" in out:
+        base = defaults.default_settings()
+        base.update(out)
+        norm = defaults.normalize_settings(base)
+        out["retry_max_attempts"] = norm["retry_max_attempts"]
+        out["retry_backoff_seconds"] = norm["retry_backoff_seconds"]
 
     # 丢弃项（用户真的用过的已移除功能）
     dropped: list[str] = []

@@ -36,12 +36,20 @@ from ..core.validate import validate_routes, validate_settings, validate_targets
 
 logger = logging.getLogger("douyin_mover.config")
 
-__all__ = ["ConfigError", "ConfigStore", "resolve_route_targets", "schema_defaults", "templates_map"]
+__all__ = [
+    "ConfigError",
+    "ConfigStore",
+    "resolve_route_targets",
+    "schema_defaults",
+    "templates_map",
+]
 
 RULES_FILE = "rules.json"
 SETTINGS_FILE = "settings.json"
 TARGETS_FILE = "targets.json"
 TEMPLATES_FILE = "templates.json"
+
+normalize_settings = defaults.normalize_settings
 
 
 class ConfigError(ValueError):
@@ -149,7 +157,7 @@ class ConfigStore:
                     logger.warning("[douyin_mover] 设置项 %s 的值不正确，已用默认值", key)
                     continue
                 merged[key] = copy.deepcopy(value)
-            return merged
+            return normalize_settings(merged)
 
     def load_targets(self) -> list[TargetResource]:
         """读取目标资源；文件不存在或损坏返回空列表。"""
@@ -242,6 +250,7 @@ class ConfigStore:
         for key, value in settings.items():
             if key in merged:
                 merged[key] = copy.deepcopy(value)
+        merged = normalize_settings(merged)
         payload = {"version": defaults.DATA_VERSION, "settings": merged}
         with self._lock:
             self._write_json(self.settings_path, payload)

@@ -271,6 +271,24 @@ class DeliveryQueue:
             )
         return self.get(job_id), True
 
+    def unignore_failed(self, job_id: str, *, now: float | None = None) -> tuple[DeliveryJob | None, bool]:
+        """撤销忽略：重新放回待处理（仍是最终失败状态，可以再重试或忽略）。
+
+        返回 (任务最新状态, 这次是否真的改了)；没被忽略过时 changed=False（幂等）。
+        """
+        now = float(self._clock() if now is None else now)
+        with self._store.transaction() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, False
+            if str(row["status"]) != "failed" or not int(row["ignored"] or 0):
+                return _row_to_job(row), False
+            conn.execute(
+                "UPDATE jobs SET ignored = 0, ignored_at = 0, updated_at = ? WHERE id = ?",
+                (now, job_id),
+            )
+        return self.get(job_id), True
+
     def failed_jobs(self, *, include_ignored: bool = True, limit: int = 500) -> list[DeliveryJob]:
         """最终失败的任务（按时间倒序，最近的在前面）。"""
         sql = "SELECT * FROM jobs WHERE status = 'failed'"

@@ -266,11 +266,12 @@ def test_format_returns_none_when_nothing_to_send():
     assert fmt.format_message(make_msg(kind="other", text="   ", title="", link="", media=[Media(type="image", url="")])) is None
 
 
-def test_format_truncates_long_text():
+def test_format_keeps_long_text_untruncated():
+    # 长文字不截断（不丢内容）：发送端按「每条消息最多字数」和换行拆成多条 QQ 消息
     out = fmt.format_message(make_msg(text="x" * 100), max_length=20)
     assert out is not None
-    assert len(out.text) == 20
-    assert out.text.endswith("…")
+    assert out.text.endswith("x" * 100)
+    assert len(out.text) > 100
 
 
 def test_format_keeps_braces_in_body_and_handles_bad_timestamp():
@@ -455,13 +456,21 @@ def test_validate_settings():
     joined = "\n".join(issues)
     assert "未知设置项：unknown_key" in joined
     assert "全局每分钟条数必须在 0–6000 之间" in joined
-    assert "重试次数必须在 1–10 之间" in joined
+    assert "最多尝试次数（含首次）必须在 1–10 之间" in joined
     assert "重试间隔必须是非空列表" in joined
     assert "断线补拉开关必须是开或关" in joined
     assert "补拉检查的会话数必须在 1–500 之间" in joined
-    assert "单条最大字数必须是整数" in joined
+    assert "每条 QQ 消息最多字数必须是整数" in joined
     assert "每批最多媒体数必须在 1–30 之间" in joined
     assert "日志级别必须是" in joined
     assert "告警会话必须是文本" in joined
     assert validate.validate_settings([]) == ["设置格式不正确"]
     assert validate.validate_settings({"retry_backoff_seconds": [1, "x"]}) == ["重试间隔必须是 0–86400 秒之间的数字"]
+    # 重试间隔个数必须 = 最多尝试次数（含首次）- 1
+    mismatch = validate.validate_settings({"retry_max_attempts": 4, "retry_backoff_seconds": [5, 30]})
+    assert mismatch == ["重试间隔的个数要和尝试次数对应：最多尝试 4 次（含首次）需要 3 个间隔，现在有 2 个"]
+    assert validate.validate_settings({"retry_max_attempts": 1, "retry_backoff_seconds": []}) == []
+    assert validate.validate_settings({"retry_max_attempts": 1, "retry_backoff_seconds": [5]}) == [
+        "最多尝试 1 次（含首次）表示不自动重试，重试间隔请留空"
+    ]
+    assert validate.validate_settings({"max_message_length": 3501}) == ["每条 QQ 消息最多字数必须在 1–3500 之间"]

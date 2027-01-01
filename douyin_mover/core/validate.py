@@ -294,13 +294,23 @@ def validate_settings(settings: Any) -> list[str]:
         if not _is_number(value) or value < 0:
             issues.append("去重窗口必须是 0 或正数（秒）")
     if "retry_max_attempts" in settings:
-        issues += _int_in_range(settings, "retry_max_attempts", 1, 10, "重试次数")
+        issues += _int_in_range(settings, "retry_max_attempts", 1, 10, "最多尝试次数（含首次）")
     if "retry_backoff_seconds" in settings:
         value = settings["retry_backoff_seconds"]
-        if not isinstance(value, list) or not value:
+        attempts = settings.get("retry_max_attempts")
+        only_retry_once = _is_int(attempts) and attempts == 1
+        if not isinstance(value, list):
+            issues.append("重试间隔必须是列表（秒）")
+        elif not value and not only_retry_once:
             issues.append("重试间隔必须是非空列表（秒）")
         elif any(not _is_number(x) or x < 0 or x > 86400 for x in value):
             issues.append("重试间隔必须是 0–86400 秒之间的数字")
+        elif _is_int(attempts) and attempts >= 1 and len(value) != attempts - 1:
+            need = attempts - 1
+            if need == 0:
+                issues.append("最多尝试 1 次（含首次）表示不自动重试，重试间隔请留空")
+            else:
+                issues.append(f"重试间隔的个数要和尝试次数对应：最多尝试 {attempts} 次（含首次）需要 {need} 个间隔，现在有 {len(value)} 个")
     if "recovery_enabled" in settings and not isinstance(settings["recovery_enabled"], bool):
         issues.append("断线补拉开关必须是开或关")
     if "recovery_conversations" in settings:
@@ -308,7 +318,7 @@ def validate_settings(settings: Any) -> list[str]:
     if "recovery_messages" in settings:
         issues += _int_in_range(settings, "recovery_messages", 1, 500, "每个会话补拉的条数")
     if "max_message_length" in settings:
-        issues += _int_in_range(settings, "max_message_length", 1, 10000, "单条最大字数")
+        issues += _int_in_range(settings, "max_message_length", 1, 3500, "每条 QQ 消息最多字数")
     if "max_media_per_batch" in settings:
         issues += _int_in_range(settings, "max_media_per_batch", 1, 30, "每批最多媒体数")
     if "log_level" in settings and settings["log_level"] not in LOG_LEVELS:

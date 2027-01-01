@@ -66,7 +66,7 @@
 | `receiver.state` | `stopped` / `connecting` / `receiving` / `reconnecting` / `needs_login` | 未开始接收 / 正在连接 / 接收正常 / 正在重连 / 登录已失效 |
 
 - `queue`：`pending` 待发送（含等待重试的）、`failed` 最终失败的任务数（含已忽略的）、`ignored` 已忽略的失败数、`retrying` 失败过还在队列里等发送的任务数。
-- `counters`：4 个旧口径的累计计数（收到 / 已转发 / 发送失败 / 补回），保留给旧调用方；界面用 `metrics`。
+- `counters`：4 个旧口径的累计计数（收到 / 已送达 / 发送失败 / 断线补回），保留给旧调用方；界面用 `metrics`。
 - `channels`：每个 QQ 发送通道一条（`available` = 当前 AstrBot 里有这个平台；`official` = QQ 官方机器人；`last_success_at` / `last_error` / `last_error_at` 是最近一次成功 / 失败）。
 - `heartbeat`：投递线程最近一次醒来处理的时间（`last_tick`，没跑过为 0；`ts` 至少是当前时间），`worker_running` 投递线程是否在跑。
 - `pending_count`：待处理事项条数（同 `GET pending` 的 `count`）。
@@ -336,7 +336,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
       "target": "aiocqhttp:group:123",
       "target_text": "福利群",
       "error": "NapCat 没连上",
-      "attempts": 3,
+      "attempts": 4,
       "failure_kind": "retryable",
       "retryable": true,
       "ignorable": true,
@@ -344,7 +344,22 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
       "created_at": 1767250000,
       "updated_at": 1767250000,
       "actions": ["retry", "ignore"],
-      "detail": { "job_id": "job_abc", "message_id": "c1:m1", "route_id": "r1", "target": "aiocqhttp:group:123", "error": "NapCat 没连上", "attempts": 3, "failure_kind": "retryable" }
+      "detail": { "job_id": "job_abc", "message_id": "c1:m1", "route_id": "r1", "target": "aiocqhttp:group:123", "error": "NapCat 没连上", "attempts": 4, "failure_kind": "retryable" }
+    },
+    {
+      "id": "issue:abc123",
+      "type": "media_download_failed",
+      "type_text": "媒体下载失败",
+      "status": "open",
+      "status_text": "待处理",
+      "summary": "阿明 的图片消息里有一张图片下载失败：链接已过期",
+      "target": "aiocqhttp:group:123",
+      "target_text": "福利群",
+      "retryable": true,
+      "ignorable": true,
+      "next_retry_at": 0,
+      "actions": ["retry", "ignore"],
+      "detail": { "job_id": "job_media", "message_id": "c1:m2", "url": "https://…", "error": "链接已过期" }
     },
     {
       "id": "login",
@@ -369,20 +384,21 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 |---|---|---|---|
 | `send_failed` | 发送失败 | `job:<job_id>` | 已放弃且可重试：`["retry", "ignore"]`；不可重试：`["ignore"]`；正在重试中：`[]` |
 | `login_expired` | 抖音登录失效 | `login` | `["relogin"]`（没有重试 / 忽略） |
-| `media_download_failed` | 媒体下载失败 | `issue:<id>` | `["ignore"]` |
+| `media_download_failed` | 媒体下载失败 | `issue:<id>` | 带 `detail.job_id`（能重新拉取）：`["retry", "ignore"]`，`retryable: true`；没有 `job_id`：`["ignore"]` |
 | `voice_transcode_failed` | 语音转码失败 | `issue:<id>` | `["ignore"]` |
 
 - `status`：发送失败为 `failed`（已放弃）/ `retrying`（正在自动重试或刚手动重试，`status_text` 为「正在自动重试」）；其它为 `open`（待处理）。
 - `failure_kind`：`retryable`（可重试）/ `uncertain`（不确定是否已送达，可手动再试）/ `non_retryable`（再试也没用：平台不存在、消息为空、目标不存在等）。
-- `retryable: true` 只对 `retryable` / `uncertain` 且当前不在重试中、未忽略的发送失败开放。
+- `retryable: true` 对 `retryable` / `uncertain` 且当前不在重试中、未忽略的发送失败开放；媒体下载失败带 `detail.job_id` 时也开放（界面按钮叫「重新拉取」）。
 - `next_retry_at`：正在自动重试时的下次尝试时间，否则 0。
-- 已忽略的不再出现在 `items` 里。
+- 已忽略的不再出现在 `items` 里；对应活动记录保留，可以用 `POST pending/restore` 撤销忽略。
 
 ### `POST pending/retry`
 
 请求体 `{ "id": "job:job_abc" }`。
 
 - 立即重试：把同一条失败任务放回发送队列立刻发，**复用同一个任务、同一个幂等键和已保存的本地内容**，不重新下载、不生成新的幂等参数；只对 `retryable` / `uncertain` 开放。
+- 媒体下载失败（`issue:<id>` 且带 `detail.job_id`）：把对应任务重新放回队列、重新拉取媒体再发送一次，同时把这条问题标为已处理（记一条 `state` 活动）；没有 `job_id` 的仍返回不可重试。
 - 返回 `{ ok, detail, item, changed }`：`item` 是这条事项的最新状态；重复点不会产生重复任务（`changed: false`，`detail` 说明「已经在发送队列里了」）。
 - 不可重试的返回 `{ ok: false, detail: "这种失败重试也没用，请检查原因后忽略", item, changed: false }`；已忽略 / 已不在队列的返回 `ok: true, changed: false` 并说明。
 - 手动重试会清掉这个目标的发送冷却，马上重发。
@@ -395,6 +411,15 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 - 忽略后的发送失败仍计入「发送失败」统计，单列「已忽略」，不计入待处理数。
 - 幂等：重复忽略返回 `{ ok: true, detail: "这条已经忽略过了", item, changed: false }`，不会重复写事件。
 - 登录失效不能忽略（`ok: false`）。
+
+### `POST pending/restore`
+
+请求体 `{ "id": "job:<job_id>" }`（发送失败）或 `{ "id": "<issue_id>" }`（其它问题，即 `GET pending` 里该条的 `id`，也是 `ignored` 活动 `detail.issue_id` 的值）。
+
+- 撤销忽略：发送失败重新出现在待处理里（可重试的恢复「立即重试」，仍计入发送失败统计）；媒体等问题恢复为待处理。
+- 记一条 `state` 活动（摘要「已撤销忽略…」）；返回 `{ ok, detail, item, changed }`。
+- 登录失效不能撤销（`ok: false`）；找不到（已清理）或本来就没被忽略的返回说明，`changed: false`。
+- 界面入口：「记录 → 已忽略」里每条记录上的「撤销忽略」。
 
 ### `POST pending/retry_all`
 
@@ -410,9 +435,9 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 {
   "ok": true,
   "day": "2027-01-02",
-  "today": { "received": 3, "forwarded": 1, "partial": 0, "failed": 1, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
+  "today": { "received": 3, "matched": 2, "forwarded": 1, "partial": 0, "failed": 1, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
   "total": { "...": "同 today，累计" },
-  "definitions": { "received": "实时收到的消息（不含断线补回）", "...": "每个指标的中文口径" }
+  "definitions": { "received": "实时收到的消息（不含断线补回）…", "...": "每个指标的中文口径" }
 }
 ```
 
@@ -420,17 +445,18 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 | 字段 | 口径 |
 |---|---|
-| `received` | 实时收到的消息（含重复推来的、没命中规则的；不含断线补回） |
-| `forwarded` | 消息级：所有目标都发送成功的消息 |
+| `received` | 实时收到的消息（含重复推来的、没命中规则的；不含断线补回）。`received = skipped + forwarded + partial + failed + 待出结果` |
+| `matched` | 命中规则并生成发送任务的消息（`received − skipped`，即流程里「命中规则 / 排版并排队」的条数） |
+| `forwarded` | 消息级：所有目标都发送成功的消息（界面叫「已送达」） |
 | `partial` | 消息级：部分目标成功、部分失败的消息（单独计，不算 `forwarded`） |
-| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内） |
+| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内）；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，单独列在待处理里 |
 | `ignored` | 已忽略的发送失败（仍算失败，不再提醒；今日按忽略时间算） |
-| `recovered` | 断线后补回的消息，只记录不转发（补回单列） |
+| `recovered` | 断线补回的消息，只记录不转发（单列，不计入 `received`） |
 | `skipped` | 未转发并跳过的消息 = `skipped_duplicate` + `skipped_no_rule` + `skipped_empty` |
 | `skipped_duplicate` | 重复消息（去重窗口内），已跳过 |
 | `skipped_no_rule` | 没有规则命中，已跳过 |
 | `skipped_empty` | 没有可发送的内容，已跳过 |
-| `retrying` | 当前正在重试的发送任务数（今日 = 当前值） |
+| `retrying` | 此刻失败过、还在队列里等自动重试的发送任务数（今日 = 当前值，不是累计） |
 
 - 时间戳存 UTC；`today` 按服务器本地日期派生（本地 0 点重置），`total` 累计不重置。
 - 重试成功后消息级结果会修正（例如 `failed` → `forwarded`），计数随之加减；`ignored` 是单列，不影响 `failed`。
@@ -446,9 +472,25 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 `rate_limit_per_target_per_min`、`rate_limit_global_per_min`、`dedupe_window_seconds`、`retry_max_attempts`、`retry_backoff_seconds`、`recovery_enabled`、`recovery_conversations`、`recovery_messages`、`max_message_length`、`max_media_per_batch`、`log_level`、`alert_target`。
 
+关键口径：
+
+- **重试**：`retry_max_attempts` 是「最多尝试 N 次（含首次）」，默认 4；`retry_backoff_seconds` 是**第 1 次失败后、第 2 次失败后……各等多少秒**，个数必须等于 `N − 1`（N = 1 时为空列表 `[]`，表示失败后不自动重试）；默认 `[5, 30, 120]`。`N = 4` 即：首次失败后等 5 秒再试，再失败等 30 秒，再失败等 2 分钟，之后不再重试，记为发送失败。
+- **长文字**：`max_message_length` 范围 1–3500（QQ 单条消息安全线），默认 1000；超过不会截断丢内容，发送时按换行拆成多条 QQ 消息（单条不超过该值且不超过 3500）。
+- **媒体数**：`max_media_per_batch` 范围 1–30，默认 9；只对 NapCat 等非官方平台生效，QQ 官方机器人每条消息固定 1 个媒体（由系统锁定）。
+
 ### `POST settings`（或 `PUT settings`）
 
 请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`，校验不通过时返回 `{ ok: false, detail, issues: ["中文问题…"] }`。当前有 QQ 官方机器人平台时，`max_media_per_batch > 1` 会在 `detail` 里提示「QQ 官方机器人每条消息仍最多 1 个媒体，不受这项影响」。
+
+- 重试间隔个数与尝试次数不一致时返回 `issues`（例如「重试间隔的个数要和尝试次数对应：最多尝试 4 次（含首次）需要 3 个间隔，现在有 2 个」）；只改其中一个键时按保存后的最终配置校验。
+- 保存和读取时都会归一化（`core/defaults.py` 的 `normalize_settings`）：尝试次数为 1 时清空间隔；间隔多了截断、少了用最后一个（没有就用 5 秒）补齐，保证 `len(retry_backoff_seconds) == retry_max_attempts − 1`；`max_message_length` 限制在 1–3500。
+
+### `POST alert/test`
+
+请求体 `{}`。按**已保存**的 `alert_target` 发一条测试告警（走 AstrBot 现有通知通道 `context.send_message`，不走 5 分钟冷却，不影响告警状态）。
+
+- 返回 `{ ok, detail }`：`detail` 是中文结果，如「测试告警已发到 福利群，请到那边看看收到没有」；没有配置告警会话或发送失败时 `ok: false` 并说明原因。
+- 想测试刚改的会话，先保存设置再点「发送测试告警」。
 
 ---
 
@@ -461,13 +503,14 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 ```json
 {
   "ok": true,
+  "counts": { "received": 1, "forwarded": 2, "failed": 2, "skipped": 2, "recovered": 1, "ignored": 1, "state": 1 },
   "events": [
     {
       "ts": 1767250300,
       "kind": "forwarded",
-      "kind_text": "已转发",
+      "kind_text": "已送达",
       "ok": true,
-      "summary": "消息已发到 NapCat · 群聊 · 987654321",
+      "summary": "消息已发到 福利群",
       "detail": { "message_id": "…", "route_id": "r1", "target": "…", "attempts": 1 }
     },
     {
@@ -493,22 +536,25 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 }
 ```
 
+`counts`：各 `kind` 的全量条数（最多按最近 500 条活动统计），不受 `kind` / `q` / `ok` 筛选影响；界面筛选胶囊上的数字用它（「全部」= 各项之和）。
+
 活动事件（`kind` / `kind_text`）与 `detail` 字段（界面按需展示，没有的不显示）：
 
 | `kind` | `kind_text` | `summary` 示例 | `detail` 字段 |
 |---|---|---|---|
 | `received` | 收到消息 | `收到 阿明 的 文本，已加入发送队列（1 个目标）` | `message_id`、`kind`、`source{kind,chat_id,chat_name,sender_name}`、`routes`（规则 id 列表）、`targets`（目标键列表）、`jobs`（新入队任务数） |
-| `forwarded` | 已转发 | `消息已发到 NapCat · 群聊 · 987654321` | `message_id`、`route_id`、`target`、`attempts` |
-| `failed` | 发送失败 | `发送失败（NapCat · 群聊 · 987654321）：原因` | 同上 + `error`（失败原因，中文）、`failure_kind` |
+| `forwarded` | 已送达 | `消息已发到 福利群` | `message_id`、`route_id`、`target`、`attempts` |
+| `failed` | 发送失败 | `发送失败（通知群）：原因` | 同上 + `error`（失败原因，中文）、`failure_kind` |
 | `skipped` | 已跳过 | `收到 阿明 的 文本，没有规则命中，已跳过` / `……，重复消息，已跳过` / `……，没有可发送的内容，已跳过` | `message_id`、`kind`、`source{…}`、`reason`（`no_rule` / `duplicate` / `empty`）、`reason_text` |
-| `ignored` | 已忽略 | `已忽略发送失败（福利群）：原因` / `已忽略媒体下载失败：…` | `job_id`、`message_id`、`route_id`、`target`、`error`（发送失败）；或 `issue_id`、`type`、`summary`（其它问题） |
+| `ignored` | 已忽略 | `已忽略发送失败（通知群）：原因` / `已忽略媒体下载失败：…` | `job_id`、`message_id`、`route_id`、`target`、`error`（发送失败）；或 `issue_id`、`type`、`summary`（其它问题）。撤销忽略用 `POST pending/restore`：`job:<job_id>` 或 `issue_id` |
 | `recovered` | 断线补回 | 同 `RecoveryReport.summary()` | 同 `recovery/run` 返回的 `report` |
-| `state` | 状态变化 | `抖音账号「搬运小号」：在线` / `……：需要重新登录（原因）` / `发送到 NapCat · 群聊 · 123 已恢复正常（之前连续失败 1 次）` / `已把发送失败重新加入队列（福利群）` | 账号状态：`state`、`state_text`、`nickname`、`last_error`；发送恢复：`target`、`failures`；手动重试：`job_id`、`message_id`、`target` |
+| `state` | 状态变化 | `抖音账号「搬运小号」：在线` / `……：需要重新登录（原因）` / `发送到 通知群 已恢复正常（之前连续失败 1 次）` / `已把发送失败重新加入队列（福利群）` / `已撤销忽略（通知群）` | 账号状态：`state`、`state_text`、`nickname`、`last_error`；发送恢复：`target`、`failures`；手动重试 / 撤销忽略：`job_id`、`message_id`、`target`（撤销问题：`issue_id`、`type`） |
 
+- `summary` 里的目标用「目标显示名」（如 `福利群`、`通知群`）；完整叫法（名字 + 平台 + 群聊/私聊 + 编号）由界面用 `detail.target` 解析，各页面统一。
 - 同一个 `message_id × 目标` 只在最终有结果时记一次（发送成功或进死信），中间重试不记活动、不告警。
 - 状态重复上报（相同状态与错误）不会重复记活动；每次「在线 → 需要重新登录」告警一次。
 - 去重跳过的重复消息记一条 `skipped` 活动，同时累加计数。
-- 断线补回的消息不转发，只记一条 `recovered` 活动（带原因与补回明细）并计入 `recovered` 指标；界面标注「仅记录，不转发」。
+- 断线补回的消息不转发，只记一条 `recovered` 活动（带原因与补回明细）并计入 `recovered` 指标；界面统一叫「断线补回（仅记录，不转发）」，不计入「收到」。
 
 告警规则（避免刷屏）：
 

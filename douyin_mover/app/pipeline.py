@@ -65,6 +65,7 @@ class Pipeline:
         notifier: Any = None,
         alert_gate: AlertGate | None = None,
         platform_name: Callable[[str], str] | None = None,
+        target_label: Callable[[TargetRef], str] | None = None,
         on_enqueued: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.time,
     ):
@@ -77,6 +78,7 @@ class Pipeline:
         self._notifier = notifier
         self._alert_gate = alert_gate
         self._platform_name = platform_name
+        self._target_label = target_label
         self._on_enqueued = on_enqueued
         self._clock = clock
         self._since_prune = 0
@@ -314,6 +316,14 @@ class Pipeline:
             return ""
 
     def _target_text(self, target: TargetRef) -> str:
+        """目标在活动记录里的叫法：优先用目标资源的名字（例如「通知群」），没有再退回「平台 · 群聊 编号」。"""
+        if self._target_label is not None:
+            try:
+                label = str(self._target_label(target) or "").strip()
+                if label:
+                    return label
+            except Exception:  # 取不到名字时退回默认叫法
+                pass
         return target_text(target, self._platform_name_of(target))
 
     def _record_skip(self, msg: IncomingMessage, reason: str) -> None:

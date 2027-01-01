@@ -110,6 +110,10 @@ class PendingStore:
     def resolve(self, issue_id: str, *, now: float | None = None) -> tuple[PendingIssue | None, bool]:
         return self.set_status(issue_id, "resolved", now=now)
 
+    def restore(self, issue_id: str, *, now: float | None = None) -> tuple[PendingIssue | None, bool]:
+        """撤销忽略：重新变回待处理（open）。"""
+        return self.set_status(issue_id, "open", now=now)
+
     @staticmethod
     def _row(row: Any) -> PendingIssue:
         try:

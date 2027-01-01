@@ -40,6 +40,7 @@ ROUTE_TABLE: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("pending", ("GET",), "get_pending", "查看待处理事项"),
     ("pending/retry", ("POST",), "post_pending_retry", "立即重试失败的发送"),
     ("pending/ignore", ("POST",), "post_pending_ignore", "忽略待处理事项"),
+    ("pending/restore", ("POST",), "post_pending_restore", "撤销忽略待处理事项"),
     ("pending/retry_all", ("POST",), "post_pending_retry_all", "批量重试失败的发送"),
     ("metrics", ("GET",), "get_metrics", "查看转发指标"),
     ("settings", ("GET",), "get_settings", "读取设置"),
@@ -48,6 +49,7 @@ ROUTE_TABLE: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("logs", ("GET",), "get_logs", "查看最近运行日志"),
     ("recovery/run", ("POST",), "post_recovery_run", "立即补拉"),
     ("test/send", ("POST",), "post_test_send", "发送一条测试消息"),
+    ("alert/test", ("POST",), "post_alert_test", "发送一条测试告警"),
     ("friends", ("GET",), "get_friends", "读取抖音好友列表"),
     ("groups", ("GET",), "get_groups", "读取抖音群聊列表"),
     ("platforms", ("GET",), "get_platforms", "读取可用的 QQ 平台"),
@@ -137,6 +139,10 @@ def _build_handlers(service: Any) -> dict[str, Any]:
         body = await _json_body()
         return _safe(lambda: service.ignore_pending(body.get("id")))
 
+    async def post_pending_restore() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.restore_pending(body.get("id")))
+
     async def post_pending_retry_all() -> dict[str, Any]:
         return _safe(service.retry_all_pending)
 
@@ -185,6 +191,9 @@ def _build_handlers(service: Any) -> dict[str, Any]:
             return dict(_BAD_RESULT)
         return {"ok": bool(ok), "detail": str(detail or "")}
 
+    async def post_alert_test() -> dict[str, Any]:
+        return await _call(lambda: service.test_alert())
+
     async def get_friends() -> dict[str, Any]:
         return await _call(lambda: service.friends())
 
@@ -216,6 +225,7 @@ def _build_handlers(service: Any) -> dict[str, Any]:
         "get_pending": get_pending,
         "post_pending_retry": post_pending_retry,
         "post_pending_ignore": post_pending_ignore,
+        "post_pending_restore": post_pending_restore,
         "post_pending_retry_all": post_pending_retry_all,
         "get_metrics": get_metrics,
         "get_settings": get_settings,
@@ -224,6 +234,7 @@ def _build_handlers(service: Any) -> dict[str, Any]:
         "get_logs": get_logs,
         "post_recovery_run": post_recovery_run,
         "post_test_send": post_test_send,
+        "post_alert_test": post_alert_test,
         "get_friends": get_friends,
         "get_groups": get_groups,
         "get_platforms": get_platforms,

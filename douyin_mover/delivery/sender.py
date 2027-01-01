@@ -29,11 +29,13 @@ from .ports import PlatformInfo, SendError
 
 logger = logging.getLogger("douyin_mover.delivery")
 
-__all__ = ["AstrBotQqSink", "platform_infos", "run_awaitable", "split_text", "umo_of"]
+__all__ = ["TEXT_PER_MESSAGE", "AstrBotQqSink", "platform_infos", "run_awaitable", "split_text", "umo_of"]
 
 _MESSAGE_TYPES = {"group": "GroupMessage", "private": "FriendMessage"}
 _IMAGE_TYPES = ("image", "emoji")
-_TEXT_PER_MESSAGE = 3500
+# 单条 QQ 消息的字数安全线：超过这个字数的文字一定按换行拆成多条发出
+TEXT_PER_MESSAGE = 3500
+_TEXT_PER_MESSAGE = TEXT_PER_MESSAGE
 _OFFICIAL_MEDIA_PER_MESSAGE = 1
 
 
@@ -121,13 +123,20 @@ class AstrBotQqSink:
         *,
         submit: Callable[[Awaitable[Any]], Any] | None = None,
         max_media_per_batch: int | Callable[[], int] = 9,
-        max_text_per_message: int = _TEXT_PER_MESSAGE,
+        max_text_per_message: int | Callable[[], int] = _TEXT_PER_MESSAGE,
     ):
         self._context = context
         self._submit = submit
-        # 支持传函数（每次现取）：改设置里的「每批最多媒体数」后立即生效，不用重建发送端
+        # 支持传函数（每次现取）：改设置里的「每批最多媒体数 / 每条消息最多字数」后立即生效，不用重建发送端
         self._max_media_per_batch = max_media_per_batch
-        self._max_text_per_message = max(1, int(max_text_per_message or 1))
+        self._max_text_per_message = max_text_per_message
+
+    def _max_text_now(self) -> int:
+        value = self._max_text_per_message() if callable(self._max_text_per_message) else self._max_text_per_message
+        try:
+            return max(1, min(TEXT_PER_MESSAGE, int(value or TEXT_PER_MESSAGE)))
+        except (TypeError, ValueError):
+            return TEXT_PER_MESSAGE
 
     def _max_media_now(self) -> int:
         value = self._max_media_per_batch() if callable(self._max_media_per_batch) else self._max_media_per_batch
@@ -185,7 +194,7 @@ class AstrBotQqSink:
         from astrbot.api.message_components import Image, Plain, Video
 
         text = message.text or ""
-        text_chunks = split_text(text, self._max_text_per_message) if text.strip() else []
+        text_chunks = split_text(text, self._max_text_now()) if text.strip() else []
         media = [m for m in message.media if m.url]
         per = max(1, int(media_per_message or self._max_media_now()))
         batches = [media[i : i + per] for i in range(0, len(media), per)]

@@ -61,7 +61,7 @@ async function runRecover() {
   const res = await recoverNow()
   busy.value = ''
   recoverOk.value = !!res.ok
-  recoverText.value = res.detail || (res.ok ? '补拉完成（只记录，不转发）' : '补拉没有完成，请稍后再试')
+  recoverText.value = res.detail || (res.ok ? '断线补回完成（只记录，不转发）' : '断线补回没有完成，请稍后再试')
   notify(recoverText.value, res.ok ? 'ok' : 'bad')
   refreshLive()
 }
@@ -152,12 +152,12 @@ async function runRecover() {
           </div>
         </section>
 
-        <!-- 补拉 -->
+        <!-- 断线补回 -->
         <section class="drawer-sec">
-          <h3>断线补拉</h3>
-          <p class="hint">断线期间漏掉的消息只补记录、不转发，避免重复刷屏。补回的内容会显示在「记录 → 断线缺口」里。</p>
+          <h3>断线补回</h3>
+          <p class="hint">断线期间漏掉的消息只补记录、不转发，避免重复刷屏；补回的内容会显示在「记录 → 断线补回」里，也不计入「收到」。</p>
           <div class="drawer-actions">
-            <button class="btn" :disabled="!!busy" @click="runRecover">{{ busy === 'recover' ? '正在补拉…' : '立即补拉一次' }}</button>
+            <button class="btn" :disabled="!!busy" @click="runRecover">{{ busy === 'recover' ? '正在补回…' : '立即补回一次' }}</button>
           </div>
           <p v-if="recoverText" class="result" :class="{ bad: !recoverOk }">{{ recoverText }}</p>
         </section>

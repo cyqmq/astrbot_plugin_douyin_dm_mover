@@ -22,7 +22,7 @@ TARGET_KINDS = ("group", "private")
 ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state", "skipped", "ignored")
 ACTIVITY_KIND_TEXT = {
     "received": "收到消息",
-    "forwarded": "已转发",
+    "forwarded": "已送达",
     "failed": "发送失败",
     "recovered": "断线补回",
     "state": "状态变化",

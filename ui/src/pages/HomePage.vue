@@ -86,62 +86,88 @@ const healthMeta = computed(() => {
   return out
 })
 
+// 流程条：消息级口径（条），四步数字能对得上：收到 = 跳过 + 命中；命中 = 今日结果 + 待出结果
 const flowNodes = computed(() => {
   const t = metrics.value.today || {}
   const defs = metrics.value.definitions || {}
   const rules = store.rules || []
+  const received = Number(t.received || 0)
+  const skipped = Number(t.skipped || 0)
+  const matched = Number(t.matched ?? Math.max(0, received - skipped))
   return [
     {
       key: 'in',
       icon: 'inbox',
       title: '抖音收到',
-      value: t.received || 0,
-      sub: `跳过 ${t.skipped || 0}\n重复 ${t.skipped_duplicate || 0} · 未命中 ${t.skipped_no_rule || 0} · 空内容 ${t.skipped_empty || 0}`,
+      unit: '条',
+      value: received,
+      sub: `跳过 ${skipped} 条\n重复 ${t.skipped_duplicate || 0} · 未命中 ${t.skipped_no_rule || 0} · 空内容 ${t.skipped_empty || 0}`,
       tip: defs.received || '',
     },
     {
       key: 'rule',
       icon: 'rules',
-      title: '匹配规则',
-      value: `${rules.length} 条`,
-      sub: rules.length ? `启用 ${rules.filter((r) => r.enabled).length} 条 · 兜底 ${rules.filter((r) => r.fallback).length} 条` : '还没有规则',
-      tip: '按规则从上到下匹配；都没命中就不转发。',
+      title: '命中规则',
+      unit: '条',
+      value: matched,
+      sub: rules.length
+        ? `规则 ${rules.length} 条\n启用 ${rules.filter((r) => r.enabled).length} · 兜底 ${rules.filter((r) => r.fallback).length}`
+        : '还没有规则',
+      tip: '命中规则 = 收到 − 跳过；按规则从上到下匹配，都没命中就不转发。',
     },
     {
       key: 'tpl',
       icon: 'templates',
-      title: '排版模板',
-      value: `${(store.templates || []).length} 个`,
-      sub: '规则和目标可以各用不同模板',
-      tip: '预览和实际发送用同一套排版。',
-    },
-    {
-      key: 'queue',
-      icon: 'clock',
-      title: '发送队列',
-      value: queue.value.pending || 0,
-      sub: `等待重试 ${queue.value.retrying || 0}`,
-      tip: '待发送的任务存在本地，重启也不会丢。',
+      title: '排版并排队',
+      unit: '条',
+      value: matched,
+      sub: `模板 ${(store.templates || []).length} 个\n此刻待发送 ${queue.value.pending || 0} · 等待重试 ${queue.value.retrying || 0}`,
+      tip: '每条命中规则的消息按模板排版后排队；长文字按换行拆成多条 QQ 消息。排队任务存在本地，重启也不会丢。',
     },
     {
       key: 'out',
       icon: 'bolt',
-      title: 'QQ 送达',
-      value: t.forwarded || 0,
-      sub: `部分成功 ${t.partial || 0} · 失败 ${t.failed || 0}`,
+      title: '今日结果',
+      unit: '条',
+      value: matched,
+      sub: `已送达 ${t.forwarded || 0} · 失败 ${t.failed || 0} · 部分成功 ${t.partial || 0}`,
       tip: defs.forwarded || '',
     },
   ]
 })
 
+// 对账：收到 = 跳过 + 已送达 + 部分成功 + 发送失败 + 待出结果
+const reconcile = computed(() => {
+  const t = metrics.value.today || {}
+  const received = Number(t.received || 0)
+  const skipped = Number(t.skipped || 0)
+  const forwarded = Number(t.forwarded || 0)
+  const partial = Number(t.partial || 0)
+  const failed = Number(t.failed || 0)
+  const inFlight = Math.max(0, received - skipped - forwarded - partial - failed)
+  return { received, skipped, forwarded, partial, failed, inFlight, recovered: Number(t.recovered || 0) }
+})
+
+// 待处理事项按类型计数：发送失败、媒体下载失败、登录失效分开显示
+const pendingBreakdown = computed(() => {
+  const counts = {}
+  for (const it of pendingItems.value) {
+    const label = String(it.type_text || '需要处理')
+    counts[label] = (counts[label] || 0) + 1
+  }
+  return Object.entries(counts)
+    .map(([label, n]) => `${label} ${n}`)
+    .join(' · ')
+})
+
 const METRIC_ITEMS = [
   { key: 'received', label: '收到', tone: 'info' },
-  { key: 'forwarded', label: '已转发', tone: 'ok' },
+  { key: 'forwarded', label: '已送达', tone: 'ok' },
   { key: 'partial', label: '部分成功', tone: 'warn' },
   { key: 'failed', label: '发送失败', tone: 'bad' },
   { key: 'skipped', label: '已跳过', tone: 'muted' },
-  { key: 'recovered', label: '补回', tone: 'warn', note: '仅记录，不转发' },
-  { key: 'retrying', label: '等待重试', tone: 'muted', note: '当前值' },
+  { key: 'recovered', label: '断线补回', tone: 'warn', note: '仅记录，不转发' },
+  { key: 'retrying', label: '等待重试', tone: 'muted', note: '此刻数量' },
 ]
 const EXTRA_LABELS = {
   ignored: '已忽略',
@@ -173,12 +199,25 @@ const metricDetail = computed(() => {
     rows.push({ label: '其中已忽略（不再提醒，仍算失败）', value: cur.ignored || 0 })
   } else if (key === 'received') {
     rows.push({ label: '其中已跳过', value: cur.skipped || 0 })
-    rows.push({ label: '其中已转发', value: cur.forwarded || 0 })
+    rows.push({ label: '其中已送达', value: cur.forwarded || 0 })
     rows.push({ label: '其中部分成功', value: cur.partial || 0 })
     rows.push({ label: '其中发送失败', value: cur.failed || 0 })
-    rows.push({ label: '补回（不计入收到）', value: cur.recovered || 0 })
+    rows.push({ label: '断线补回（不计入收到）', value: cur.recovered || 0 })
   }
   return { item, def: defs.value[key] || '', rows }
+})
+
+const metricNote = computed(() => {
+  if (openMetric.value === 'failed') {
+    return '「发送失败」只算消息本身没发出去；媒体下载失败、登录失效等问题不算在这里，单独列在上方「待处理事项」里。'
+  }
+  if (openMetric.value === 'received') {
+    return '等待重试或还在发送中的消息，要等有结果后才会计入已送达 / 失败。断线补回只记录，不计入收到。'
+  }
+  if (openMetric.value === 'recovered') {
+    return '断线补回的消息只记录、不转发，也不算在「收到」里。'
+  }
+  return ''
 })
 
 function toggleMetric(key) {
@@ -214,7 +253,7 @@ async function onIgnore(item) {
   busyId.value = item.id
   const res = await ignorePending(item.id)
   busyId.value = ''
-  notify(res.detail || (res.ok ? '已忽略' : '忽略没有成功'), res.ok ? 'ok' : 'bad')
+  notify(res.ok ? '已忽略，不再提醒；可在「记录」里撤销' : res.detail || '忽略没有成功', res.ok ? 'ok' : 'bad')
   await refreshLive()
 }
 
@@ -309,7 +348,7 @@ watch(
         <div class="card-head">
           <div>
             <h2>待处理事项 <span class="badge b-warn">{{ pendingItems.length }}</span></h2>
-            <p class="card-sub">发送失败、登录失效等问题集中在这里；处理完就不再显示。</p>
+            <p class="card-sub">{{ pendingBreakdown }}。发送失败、媒体下载失败、登录失效分开列；处理完就不再显示。</p>
           </div>
           <button v-if="retryableCount > 1" class="btn small" :disabled="retryingAll" @click="onRetryAll">
             {{ retryingAll ? '正在处理…' : `全部重试（${retryableCount}）` }}
@@ -334,17 +373,20 @@ watch(
         <div class="card-head">
           <div>
             <h2>处理流程</h2>
-            <p class="card-sub">消息从收到到发到 QQ 的路线，只读概览；数字为今日。</p>
+            <p class="card-sub">今日数字（从服务器本地 0 点算起）；数字单位是「消息条数」，「此刻待发送 / 等待重试」是当前队列快照。</p>
           </div>
         </div>
         <ol class="flow">
           <li v-for="(n, i) in flowNodes" :key="n.key" class="flow-node" :title="n.tip">
             <div class="flow-top"><Icon :name="n.icon" :size="15" /><span>{{ n.title }}</span></div>
-            <strong class="flow-v">{{ n.value }}</strong>
+            <strong class="flow-v">{{ n.value }}<small>{{ n.unit }}</small></strong>
             <p class="flow-sub">{{ n.sub }}</p>
             <span v-if="i < flowNodes.length - 1" class="flow-arrow"><Icon name="arrow" :size="16" /></span>
           </li>
         </ol>
+        <p class="hint flow-check">
+          对账：收到 {{ reconcile.received }} = 跳过 {{ reconcile.skipped }} + 已送达 {{ reconcile.forwarded }} + 部分成功 {{ reconcile.partial }} + 发送失败 {{ reconcile.failed }}<template v-if="reconcile.inFlight"> + 待出结果 {{ reconcile.inFlight }}</template>。断线补回 {{ reconcile.recovered }} 条只记录、不转发，不计入「收到」。
+        </p>
       </section>
 
       <!-- 指标 -->
@@ -380,7 +422,7 @@ watch(
           <ul v-if="metricDetail.rows.length" class="metric-rows">
             <li v-for="r in metricDetail.rows" :key="r.label"><span>{{ r.label }}</span><strong>{{ r.value }}</strong></li>
           </ul>
-          <p v-if="openMetric === 'received'" class="hint">等待重试或还在发送中的消息，要等有结果后才会计入已转发 / 失败。</p>
+          <p v-if="metricNote" class="hint">{{ metricNote }}</p>
         </div>
         <p v-else class="hint metric-tip">点任意指标可以看口径和拆解。</p>
         <details class="metric-defs">
@@ -400,7 +442,7 @@ watch(
           </div>
           <button class="btn small" @click="goPage('records')">查看全部</button>
         </div>
-        <p v-if="!events.length" class="empty">暂时没有动态。收到消息、转发成功、失败都会显示在这里。</p>
+        <p v-if="!events.length" class="empty">暂时没有动态。收到消息、已送达、发送失败都会显示在这里；断线补回只记录、不转发。</p>
         <div v-else class="ev-list">
           <EventRow v-for="(e, i) in events" :key="i" :event="e" compact :now="now" />
         </div>

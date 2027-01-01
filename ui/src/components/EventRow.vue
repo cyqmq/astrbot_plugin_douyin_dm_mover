@@ -1,9 +1,9 @@
 <script setup>
-// 一条活动记录：收到 / 已转发 / 发送失败 / 已跳过 / 已忽略 / 断线缺口 / 状态变化。
-// 首页用 compact 模式（只显示时间、类型和一句话）；记录页显示明细与操作。
-import { computed } from 'vue'
-import { fmtFuture, fmtGap, fmtTime, kindText, kindTone } from '../shared.js'
-import { pendingForFailed, targetLabelByUmo } from '../store.js'
+// 一条活动记录：收到 / 已送达 / 发送失败 / 已跳过 / 已忽略 / 断线补回 / 状态变化。
+// 首页用 compact 模式（时间带日期、类型和一句话）；记录页显示明细与操作（重试 / 忽略需确认 / 撤销忽略）。
+import { computed, ref } from 'vue'
+import { fmtFuture, fmtGap, fmtTime, kindText, kindTone, retryHint } from '../shared.js'
+import { pendingForFailed, targetFullTextOf } from '../store.js'
 
 const props = defineProps({
   event: { type: Object, required: true },
@@ -11,7 +11,9 @@ const props = defineProps({
   now: { type: Number, default: 0 },
   busy: { type: Boolean, default: false },
 })
-defineEmits(['retry', 'ignore'])
+const emit = defineEmits(['retry', 'ignore', 'restore'])
+
+const confirming = ref(false)
 
 const e = computed(() => props.event || {})
 const d = computed(() => (e.value.detail && typeof e.value.detail === 'object' ? e.value.detail : {}))
@@ -30,7 +32,13 @@ const failureText = computed(() => FAILURE_TEXT[String(d.value.failure_kind || '
 
 const hasReason = computed(() => !!d.value.error && !String(e.value.summary || '').includes(d.value.error))
 
-const targetName = computed(() => (d.value.target ? targetLabelByUmo(d.value.target) : ''))
+const targetName = computed(() => (d.value.target ? targetFullTextOf(d.value.target) : ''))
+
+const retryTip = computed(() => {
+  if (props.compact || e.value.kind !== 'failed') return ''
+  if (!pend.value || pend.value.status === 'retrying') return ''
+  return retryHint(d.value.error, d.value.failure_kind)
+})
 
 const nextText = computed(() => {
   if (!props.compact && e.value.kind === 'failed' && pend.value) {
@@ -53,18 +61,36 @@ const recovery = computed(() => {
   return {
     reason: d.value.reason_text || '',
     gap: gap > 0 ? `离线约 ${fmtGap(gap)}` : '',
-    count: `补回 ${Number(d.value.recovered || 0)} 条`,
+    count: `断线补回 ${Number(d.value.recovered || 0)} 条`,
     convCount: `涉及 ${Number(d.value.conversations || 0)} 个会话`,
     failed: d.value.ok === false,
     note: d.value.note || '',
     convs,
   }
 })
+
+// 已忽略的记录：能撤销时给出撤销按钮（发送失败用 job:<编号>，其它问题用问题编号）
+const restoreId = computed(() => {
+  if (e.value.kind !== 'ignored') return ''
+  if (d.value.job_id) return `job:${d.value.job_id}`
+  if (d.value.issue_id) return String(d.value.issue_id)
+  return ''
+})
+
+function askIgnore() {
+  confirming.value = true
+}
+
+function confirmIgnore() {
+  if (props.busy || !pend.value) return
+  confirming.value = false
+  emit('ignore', pend.value.id)
+}
 </script>
 
 <template>
   <div class="ev" :class="['tone-' + tone, { compact, bad: e.ok === false }]">
-    <span class="ev-time" :title="fmtTime(e.ts)">{{ compact ? fmtTime(e.ts).slice(6) : fmtTime(e.ts) }}</span>
+    <span class="ev-time" :title="fmtTime(e.ts)">{{ compact ? fmtTime(e.ts).slice(0, 11) : fmtTime(e.ts) }}</span>
     <span class="badge" :class="'b-' + tone">{{ kindLabel }}</span>
     <div class="ev-body">
       <p class="ev-summary">{{ e.summary }}</p>
@@ -76,11 +102,12 @@ const recovery = computed(() => {
           <span v-if="targetName" class="ev-chip">目标：{{ targetName }}</span>
           <span v-if="d.attempts" class="ev-chip">已尝试 {{ d.attempts }} 次</span>
           <span v-if="failureText" class="ev-chip">{{ failureText }}</span>
-          <span class="ev-chip" :class="{ warn: pend && pend.status === 'retrying' }">{{ nextText }}</span>
+          <span v-if="nextText" class="ev-chip" :class="{ warn: pend && pend.status === 'retrying' }">{{ nextText }}</span>
         </div>
+        <p v-if="retryTip" class="ev-hint">{{ retryTip }}</p>
       </template>
 
-      <!-- 断线缺口：只记录不转发 -->
+      <!-- 断线补回：只记录不转发 -->
       <template v-if="e.kind === 'recovered' && !compact && recovery">
         <div class="ev-meta">
           <span class="badge b-warn">仅记录，不转发</span>
@@ -89,7 +116,7 @@ const recovery = computed(() => {
           <span class="ev-chip">{{ recovery.count }}</span>
           <span class="ev-chip">{{ recovery.convCount }}</span>
         </div>
-        <p v-if="recovery.failed" class="ev-reason">{{ recovery.note || '这次补拉没有完成，稍后会自动再试' }}</p>
+        <p v-if="recovery.failed" class="ev-reason">{{ recovery.note || '这次断线补回没有完成，稍后会自动再试' }}</p>
         <div v-if="recovery.convs.length" class="ev-meta">
           <span v-for="(c, i) in recovery.convs" :key="i" class="ev-chip">
             {{ c.chat_name || '未知会话' }} × {{ c.count }}
@@ -102,7 +129,7 @@ const recovery = computed(() => {
         <div class="ev-meta"><span class="ev-chip">{{ skipReason }}</span></div>
       </template>
 
-      <!-- 已忽略 -->
+      <!-- 已忽略：可回看明细，也可以撤销忽略 -->
       <template v-if="e.kind === 'ignored' && !compact">
         <div v-if="targetName || hasReason || d.summary" class="ev-meta">
           <span v-if="targetName" class="ev-chip">目标：{{ targetName }}</span>
@@ -111,7 +138,7 @@ const recovery = computed(() => {
         </div>
       </template>
 
-      <!-- 已转发 -->
+      <!-- 已送达 -->
       <template v-if="e.kind === 'forwarded' && !compact && targetName">
         <div class="ev-meta">
           <span class="ev-chip">目标：{{ targetName }}</span>
@@ -119,11 +146,21 @@ const recovery = computed(() => {
         </div>
       </template>
     </div>
-    <div v-if="!compact && e.kind === 'failed'" class="ev-actions">
-      <button v-if="pendActions.includes('retry')" class="btn small primary" :disabled="busy" @click="$emit('retry', pend.id)">
-        {{ busy ? '处理中…' : '立即重试' }}
-      </button>
-      <button v-if="pendActions.includes('ignore')" class="btn small" :disabled="busy" @click="$emit('ignore', pend.id)">忽略</button>
+    <div v-if="!compact && e.kind === 'failed' && (pendActions.length || confirming)" class="ev-actions">
+      <template v-if="confirming">
+        <span class="ev-confirm-text">确认忽略？</span>
+        <button class="btn small danger" :disabled="busy" @click="confirmIgnore">确认忽略</button>
+        <button class="btn small" :disabled="busy" @click="confirming = false">取消</button>
+      </template>
+      <template v-else>
+        <button v-if="pendActions.includes('retry')" class="btn small primary" :disabled="busy" @click="$emit('retry', pend.id)">
+          {{ busy ? '处理中…' : '立即重试' }}
+        </button>
+        <button v-if="pendActions.includes('ignore')" class="btn small" :disabled="busy" @click="askIgnore">忽略</button>
+      </template>
+    </div>
+    <div v-else-if="!compact && e.kind === 'ignored' && restoreId" class="ev-actions">
+      <button class="btn small" :disabled="busy" @click="$emit('restore', restoreId)">撤销忽略</button>
     </div>
   </div>
 </template>

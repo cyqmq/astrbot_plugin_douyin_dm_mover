@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..core import policy
+from ..core.defaults import normalize_settings
 from ..core.model import (
     ACCOUNT_STATE_TEXT,
     FAILURE_RETRYABLE,
@@ -54,7 +55,7 @@ from ..core.templates import (
 from ..core.validate import validate_routes, validate_settings, validate_target
 from ..delivery.health import TargetHealth
 from ..delivery.queue import DeliveryQueue
-from ..delivery.sender import AstrBotQqSink
+from ..delivery.sender import TEXT_PER_MESSAGE, AstrBotQqSink
 from ..delivery.worker import DeliveryWorker, error_text
 from ..douyin.source import DouyinSourceImpl
 from ..migrate import migrate_legacy as _migrate_legacy
@@ -81,17 +82,18 @@ _RECEIVER_STATE_OF_ACCOUNT = {
 
 # 指标口径（接口返回 definitions，界面直接拿来当说明文字）
 _METRIC_DEFINITIONS: dict[str, str] = {
-    "received": "实时收到的消息（不含断线补回）",
+    "received": "实时收到的消息（不含断线补回）；收到 = 已跳过 + 已送达 + 部分成功 + 发送失败",
+    "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
-    "recovered": "断线后补回的消息，只记录不转发",
-    "skipped": "未转发并跳过的消息（没命中规则 + 重复 + 没有可发送内容）",
+    "recovered": "断线补回的消息，只记录不转发（不计入收到）",
+    "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
     "skipped_duplicate": "重复消息，已跳过",
     "skipped_no_rule": "没有规则命中，已跳过",
     "skipped_empty": "没有可发送的内容，已跳过",
-    "retrying": "正在自动重试的发送任务",
+    "retrying": "正在排队 / 等待自动重试的发送任务（此刻数量，不是今日累计）",
 }
 # 按天 / 累计落盘的原始计数名（「跳过」的合计与「已忽略 / 重试中」由这些派生）
 _RAW_COUNTERS = (
@@ -193,6 +195,7 @@ class MoverService:
                 context,
                 submit=submit,
                 max_media_per_batch=lambda: int(self._settings.get("max_media_per_batch", 9) or 9),
+                max_text_per_message=self._max_length,
             )
         self.worker: DeliveryWorker | None = None
         self.pipeline = Pipeline(
@@ -205,6 +208,7 @@ class MoverService:
             notifier=self.notifier,
             alert_gate=self.alert_gate,
             platform_name=self.platform_name,
+            target_label=self._target_label,
             on_enqueued=self._wake_worker,
             clock=clock,
         )
@@ -340,8 +344,9 @@ class MoverService:
             resolve_route_targets(route, self._targets)
 
     def _max_length(self) -> int:
+        """每条 QQ 消息最多多少字（超出按换行拆成多条发送）；不超过单条安全线 3500 字。"""
         try:
-            return max(1, int(self._settings.get("max_message_length", 1000) or 1000))
+            return max(1, min(TEXT_PER_MESSAGE, int(self._settings.get("max_message_length", 1000) or 1000)))
         except (TypeError, ValueError):
             return 1000
 
@@ -1054,14 +1059,26 @@ class MoverService:
             },
         }
 
+    @staticmethod
+    def _issue_retryable(issue: Any) -> bool:
+        """媒体下载失败的问题如果能找到对应的发送任务，就可以重新拉取媒体再发一次。"""
+        if str(getattr(issue, "type", "") or "") != "media_download_failed":
+            return False
+        detail = getattr(issue, "detail", None)
+        return isinstance(detail, dict) and bool(str(detail.get("job_id") or "").strip())
+
     def _issue_item(self, issue: Any) -> dict[str, Any]:
         d = issue_to_dict(issue)
+        retryable = issue.status == "open" and self._issue_retryable(issue)
+        actions: list[str] = []
+        if issue.status == "open":
+            actions = ["retry", "ignore"] if retryable else ["ignore"]
         d.update(
             {
-                "retryable": False,
+                "retryable": retryable,
                 "ignorable": issue.status == "open",
                 "next_retry_at": 0.0,
-                "actions": ["ignore"] if issue.status == "open" else [],
+                "actions": actions,
                 "status_text": {"open": "待处理", "ignored": "已忽略", "resolved": "已处理"}.get(issue.status, issue.status),
             }
         )
@@ -1125,6 +1142,35 @@ class MoverService:
                 return {"ok": False, "detail": "登录失效需要重新扫码登录，不能重试", "item": None, "changed": False}
             issue = self.pending_store.get(iid)
             if issue is not None:
+                if self._issue_retryable(issue):
+                    job_id = str(issue.detail.get("job_id") or "").strip()
+                    job = self.queue.get(job_id)
+                    if job is None:
+                        self.pending_store.resolve(iid, now=self._clock())
+                        return {
+                            "ok": False,
+                            "detail": "对应的发送任务已经不在了（可能已经发出），这条问题已标为已处理",
+                            "item": None,
+                            "changed": True,
+                        }
+                    updated, changed = self.queue.requeue_failed(job_id, now=self._clock())
+                    if updated is not None and changed:
+                        self.pending_store.resolve(iid, now=self._clock())
+                        self.health.record_success(policy.target_key(updated.target))
+                        self._wake_worker()
+                        self.activity.record(
+                            "state",
+                            True,
+                            f"已重新拉取媒体并重新加入队列（{self._target_label(updated.target)}）",
+                            {"job_id": updated.id, "message_id": updated.message_id, "target": policy.target_key(updated.target)},
+                        )
+                        return {
+                            "ok": True,
+                            "detail": "已重新拉取媒体并重新加入发送队列，马上重试",
+                            "item": self._job_item_by_id(job_id),
+                            "changed": True,
+                        }
+                    return {"ok": True, "detail": "这条任务已经不在队列里了", "item": None, "changed": False}
                 return {"ok": False, "detail": "这类问题没有立即重试，请处理后忽略", "item": self._issue_item(issue), "changed": False}
             return {"ok": False, "detail": "找不到这条待处理事项（可能已经处理）", "item": None, "changed": False}
         job_id = iid[4:]
@@ -1219,6 +1265,47 @@ class MoverService:
             }
         return {"ok": False, "detail": "找不到这条待处理事项（可能已经处理）", "item": None, "changed": False}
 
+    def restore_pending(self, item_id: Any) -> dict[str, Any]:
+        """撤销忽略：把已忽略的发送失败 / 问题重新放回待处理。"""
+        iid = str(item_id or "").strip()
+        if iid == "login":
+            return {"ok": False, "detail": "登录失效不能撤销忽略，请重新扫码登录", "item": None, "changed": False}
+        if iid.startswith("job:"):
+            job_id = iid[4:]
+            updated, changed = self.queue.unignore_failed(job_id, now=self._clock())
+            if updated is None:
+                return {"ok": False, "detail": "找不到这条发送失败（可能已经清理）", "item": None, "changed": False}
+            if changed:
+                self.activity.record(
+                    "state",
+                    True,
+                    f"已撤销忽略（{self._target_label(updated.target)}）",
+                    {"job_id": updated.id, "message_id": updated.message_id, "target": policy.target_key(updated.target)},
+                )
+            return {
+                "ok": True,
+                "detail": "已撤销忽略，重新出现在待处理里" if changed else "这条没有被忽略",
+                "item": self._job_item(updated),
+                "changed": changed,
+            }
+        issue = self.pending_store.get(iid)
+        if issue is not None:
+            updated_issue, changed = self.pending_store.restore(iid, now=self._clock())
+            if changed and updated_issue is not None:
+                self.activity.record(
+                    "state",
+                    True,
+                    f"已撤销忽略：{PENDING_TYPE_TEXT.get(updated_issue.type, '问题')}（{updated_issue.summary}）",
+                    {"issue_id": updated_issue.id, "type": updated_issue.type},
+                )
+            return {
+                "ok": True,
+                "detail": "已撤销忽略，重新出现在待处理里" if changed else "这条没有被忽略",
+                "item": self._issue_item(updated_issue) if updated_issue is not None else None,
+                "changed": changed,
+            }
+        return {"ok": False, "detail": "找不到这条记录（可能已经清理）", "item": None, "changed": False}
+
     def retry_all_pending(self) -> dict[str, Any]:
         """批量重试：只把可重试 / 不确定的失败重新加入队列，不能重试的跳过。"""
         now = float(self._clock())
@@ -1264,6 +1351,7 @@ class MoverService:
             skipped = src["duplicates"] + src["skipped_no_rule"] + src["skipped_empty"]
             return {
                 "received": src["received"],
+                "matched": max(0, src["received"] - skipped),
                 "forwarded": src["forwarded"],
                 "partial": src["partial"],
                 "failed": src["failed"],
@@ -1296,11 +1384,16 @@ class MoverService:
     def save_settings(self, patch: Any) -> dict[str, Any]:
         if not isinstance(patch, dict):
             return {"ok": False, "detail": "设置没有保存，请检查下面的问题", "issues": ["设置格式不正确"]}
-        issues = validate_settings(patch)
+        # 只改了重试间隔时，也按当前「最多尝试次数」检查间隔个数是否对应
+        check = dict(patch)
+        if "retry_backoff_seconds" in check and "retry_max_attempts" not in check:
+            check["retry_max_attempts"] = self._settings.get("retry_max_attempts", 4)
+        issues = validate_settings(check)
         if issues:
             return {"ok": False, "detail": "设置没有保存，请检查下面的问题", "issues": issues}
         merged = dict(self._settings)
         merged.update(patch)
+        merged = normalize_settings(merged)
         try:
             saved = self.config.save_settings(merged)
         except ConfigError as exc:
@@ -1334,7 +1427,12 @@ class MoverService:
             size = 100
         kind_text = str(kind or "").strip() or None
         events = self.activity.list(kind=kind_text, ok=_parse_bool(ok), q=str(q or ""), limit=size)
-        return {"ok": True, "events": events}
+        # 各类型条数（不受当前筛选影响），记录页筛选胶囊上的数字用
+        counts: dict[str, int] = {}
+        for e in self.activity.list(limit=500):
+            k = str(e.get("kind") or "")
+            counts[k] = counts.get(k, 0) + 1
+        return {"ok": True, "events": events, "counts": counts}
 
     def log_lines(self, *, level: Any = None, q: Any = None, limit: Any = 200) -> dict[str, Any]:
         return {
@@ -1405,6 +1503,45 @@ class MoverService:
             return False, f"发送失败：{error_text(exc)}"
         who = target_text(target, self.platform_name(target.adapter_id))
         return True, f"测试消息已发到 {who}，请到那边看看收到没有。"
+
+    def test_alert(self) -> dict[str, Any]:
+        """发一条测试告警到当前设置里的告警会话（走 AstrBot 现有消息通道，不受 5 分钟冷却限制）。"""
+        target = ""
+        fn = getattr(self.notifier, "target", None)
+        if callable(fn):
+            try:
+                target = str(fn() or "").strip()
+            except Exception:  # noqa: BLE001 - 读不到按未配置处理
+                target = ""
+        if not target:
+            return {"ok": False, "detail": "还没有选告警通知会话：先在上面选一个会话，再点「发送测试告警」"}
+        text = "「抖音消息搬运」测试告警\n收到这条消息，说明告警通知可以正常送达。"
+        try:
+            ok = bool(self.notifier.notify(text))
+        except Exception:  # 发送失败只提示，不影响其它功能
+            logger.warning("[douyin_mover] 发送测试告警失败", exc_info=True)
+            ok = False
+        if not ok:
+            return {
+                "ok": False,
+                "detail": "测试告警没有发出去：请检查告警会话是否写对、AstrBot 里对应的 QQ 平台是否在线",
+            }
+        who = self._umo_label(target)
+        return {"ok": True, "detail": f"测试告警已发到 {who}，请到那边看看收到没有"}
+
+    def _umo_label(self, umo: str) -> str:
+        """会话标识 → 给人看的名字：优先用目标资源的名字，其次「平台 · 群聊 编号」。"""
+        parts = str(umo or "").split(":")
+        if len(parts) != 3 or not parts[0] or not parts[2]:
+            return str(umo or "")
+        adapter, mtype, value = parts
+        kind = "group" if mtype.lower().startswith("group") else "private"
+        for res in self._targets.values():
+            if res.adapter == adapter and res.kind == kind and res.value == value and res.display_name:
+                return res.display_name
+        platform = self.platform_name(adapter) or adapter
+        kind_text = "群聊" if kind == "group" else "私聊"
+        return f"{platform} · {kind_text} {value}"
 
 
 # ----------------------------------------------------------------------
