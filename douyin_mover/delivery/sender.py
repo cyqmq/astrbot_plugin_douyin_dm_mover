@@ -120,13 +120,21 @@ class AstrBotQqSink:
         context: Any,
         *,
         submit: Callable[[Awaitable[Any]], Any] | None = None,
-        max_media_per_batch: int = 9,
+        max_media_per_batch: int | Callable[[], int] = 9,
         max_text_per_message: int = _TEXT_PER_MESSAGE,
     ):
         self._context = context
         self._submit = submit
-        self._max_media_per_batch = max(1, int(max_media_per_batch or 1))
+        # 支持传函数（每次现取）：改设置里的「每批最多媒体数」后立即生效，不用重建发送端
+        self._max_media_per_batch = max_media_per_batch
         self._max_text_per_message = max(1, int(max_text_per_message or 1))
+
+    def _max_media_now(self) -> int:
+        value = self._max_media_per_batch() if callable(self._max_media_per_batch) else self._max_media_per_batch
+        try:
+            return max(1, int(value or 1))
+        except (TypeError, ValueError):
+            return 9
 
     def platforms(self) -> list[PlatformInfo]:
         return platform_infos(self._context)
@@ -143,7 +151,7 @@ class AstrBotQqSink:
             ptype = str(target.adapter_id or "").lower()
         if ptype.startswith("qq_official"):
             return _OFFICIAL_MEDIA_PER_MESSAGE
-        return self._max_media_per_batch
+        return self._max_media_now()
 
     def send(self, target: TargetRef, message: RenderedMessage, *, start: int = 0) -> int:
         """把一条排版结果发出去，返回一共拆成了几条 QQ 消息。
@@ -179,7 +187,7 @@ class AstrBotQqSink:
         text = message.text or ""
         text_chunks = split_text(text, self._max_text_per_message) if text.strip() else []
         media = [m for m in message.media if m.url]
-        per = max(1, int(media_per_message or self._max_media_per_batch))
+        per = max(1, int(media_per_message or self._max_media_now()))
         batches = [media[i : i + per] for i in range(0, len(media), per)]
 
         chains: list[Any] = []

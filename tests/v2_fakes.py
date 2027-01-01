@@ -24,8 +24,18 @@ class FakeSource:
         self.qr_requests = 0
         self.recover_calls = 0
         self.mfa_codes: list[str] = []
+        self.mfa_ok = True
         self.emitted: list[IncomingMessage] = []
         self._status = SourceStatus()
+        # 第 6 步（控制面）用到的扩展：假数据 / 记录调用
+        self.qr_info = QrCodeInfo(url="https://example.invalid/qr", state="pending")
+        self.recover_result: RecoveryReport | None = None
+        self.reconnect_result = True
+        self.reconnect_calls = 0
+        self.receiver: dict = {}
+        self.friends_result: dict = {"ok": True, "friends": []}
+        self.groups_result: dict = {"ok": True, "groups": []}
+        self.recovery_settings: list[dict] = []
 
     def bind(self, listener) -> None:
         self.listener = listener
@@ -41,18 +51,36 @@ class FakeSource:
 
     def request_qr(self) -> QrCodeInfo:
         self.qr_requests += 1
-        return QrCodeInfo(url="https://example.invalid/qr", state="pending")
+        return self.qr_info
 
     def submit_mfa(self, code: str) -> bool:
         self.mfa_codes.append(code)
-        return True
+        return self.mfa_ok
 
     def logout(self) -> None:
         self.logged_out = True
 
     def recover_now(self) -> RecoveryReport | None:
         self.recover_calls += 1
-        return None
+        return self.recover_result
+
+    def reconnect(self) -> bool:
+        self.reconnect_calls += 1
+        return self.reconnect_result
+
+    def receiver_snapshot(self) -> dict:
+        return dict(self.receiver)
+
+    def update_recovery_settings(self, *, enabled=None, conversations=None, messages=None) -> None:
+        self.recovery_settings.append(
+            {"enabled": enabled, "conversations": conversations, "messages": messages}
+        )
+
+    def friends(self) -> dict:
+        return dict(self.friends_result)
+
+    def groups(self) -> dict:
+        return dict(self.groups_result)
 
     # ---- 测试辅助 ----
     def emit(self, msg: IncomingMessage) -> None:

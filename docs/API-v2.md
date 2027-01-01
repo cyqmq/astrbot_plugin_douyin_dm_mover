@@ -1,8 +1,10 @@
 # 控制台 API 契约（2.0）
 
 > 前端（界面）只调用这里的接口；所有路径前缀为 `douyin_dm_mover/`。
+> 在 AstrBot 里实际地址是 `/api/plugins/extensions/douyin_dm_mover/<路径>`（GET / POST / PUT，沿用 AstrBot 控制台的登录状态）。
 > 统一返回 JSON：成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "detail": "中文说明" }`。
 > 所有面向用户的文字（`*_text`、`summary`、`detail`）都是普通中文，界面直接显示即可。
+> 接口内部出错时只返回 `{ "ok": false, "detail": "操作没有完成，请稍后再试" }`（不抛异常给 AstrBot），细节看 `logs` 接口。
 
 ---
 
@@ -131,7 +133,9 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 ### `PUT settings`
 
-请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`。
+请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`，校验不通过时返回 `{ ok: false, detail, issues: ["中文问题…"] }`。
+
+设置存在数据目录的 `settings.json`（2.0 的唯一来源）；AstrBot 插件配置页里的旧配置只作为旧数据转换的输入，改了不会影响 2.0。
 
 ---
 
@@ -251,3 +255,21 @@ https://www.douyin.com/video/123     ← 有链接才出现
 ## 8. 预览用假数据
 
 第 7 步（界面）之前，仓库提供一份本地假数据与 mock 接口（`web` 开发用），字段与本文档一致，便于不启动 AstrBot 预览界面。
+
+---
+
+## 9. 聊天命令（与界面并列的应急入口）
+
+在 QQ 等聊天窗口里直接发（命令前缀按 AstrBot 设置，默认 `/`）：
+
+| 命令 | 作用 |
+|---|---|
+| `/dyf status` | 查看搬运状态（账号、接收、待发送、累计） |
+| `/dyf login` | 开始扫码登录（回复二维码图片与说明） |
+| `/dyf code 123456` | 提交手机收到的短信验证码 |
+| `/dyf logout` | 退出抖音登录并清除本机登录信息 |
+| `/dyf reconnect` | 重新连接抖音（不用重载插件） |
+| `/dyf recover` | 立即补拉一次（只记录，不转发） |
+| `/dyf test 123456` | 往 QQ 群 123456 发一条测试消息；私聊写成 `aiocqhttp:FriendMessage:QQ号`（平台 id 看 `platforms` 接口） |
+
+命令只回文字 / 二维码，不走大模型；文案全部普通中文。

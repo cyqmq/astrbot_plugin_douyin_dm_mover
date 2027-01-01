@@ -1,8 +1,9 @@
-"""astrbot_plugin_douyin_dm_mover：把抖音 Bot 账号收到的私信（含视频/分享卡片）
-自动搬进指定 QQ 群。
+"""抖音私信 → QQ 搬运插件 2.0：AstrBot 入口（生命周期、命令）。
 
-装配与生命周期见 DESIGN.md §8。
+业务都在 douyin_mover/ 包里（core 纯领域 / douyin 抖音适配 / delivery 投递 / app 应用装配）。
+本文件只做三件事：重载时清掉旧模块缓存、把 2.0 服务装配起来、注册 /dyf 命令。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -18,219 +19,128 @@ if _PLUGIN_ROOT in sys.path:
     sys.path.remove(_PLUGIN_ROOT)
 sys.path.insert(0, _PLUGIN_ROOT)
 
-# 重载兜底：AstrBot 清理 sys.modules 只清 data.plugins.<dir>.* 前缀，清不到本插件的
-# 裸名包（dyf_gateway/dyf_core/dyf_config）与主模块路径，主动清理残留缓存，确保
-# 重载时加载新代码而非旧缓存。只清本插件相关前缀，避免误伤其它插件共享的裸名模块。
+# 重载兜底：AstrBot 重载插件只清理 data.plugins.<目录>.* 前缀，清不到本插件的裸名包
+# douyin_mover；只在 AstrBot 真正加载本插件（模块路径带插件目录名）时清理，
+# 测试里 import main 不受影响。
 _PLUGIN_MODULE_PREFIX = "astrbot_plugin_douyin_dm_mover"
-_BARE_PLUGIN_PREFIXES = ("dyf_gateway", "dyf_core", "dyf_config")
+if __name__ != "main" and (_PLUGIN_MODULE_PREFIX in __name__ or __name__.startswith("data.plugins.")):
+    for _key in list(sys.modules):
+        if _key == "douyin_mover" or _key.startswith("douyin_mover."):
+            sys.modules.pop(_key, None)
 
+from douyin_mover.app import plugin as plugin_runtime
+from douyin_mover.app.api import register_api
 
-def _is_own_module(key: str) -> bool:
-    """本插件子模块键：精确包名或 包名. 子模块（不匹配 dyf_gateway_extra 等第三方）。"""
-    return any(key == p or key.startswith(p + ".") for p in _BARE_PLUGIN_PREFIXES)
-
-
-for _key in list(sys.modules):
-    if _is_own_module(_key) or _PLUGIN_MODULE_PREFIX in _key:
-        sys.modules.pop(_key, None)
-
-from dyf_config import DEFAULT_DATA_DIR, DEFAULT_SOURCES
-from dyf_core.dashboard import DashboardApi
-from dyf_core.forward_manager import ForwardManager
-from dyf_core.listener import MessageListener
-from dyf_core.logs import LogRing
-from dyf_gateway import build_gateway
-
-
-def _resolve_data_dir() -> str:
-    """登录会话/设备等持久化目录：锚定到 AstrBot 数据目录（data/plugin_data/<插件>），
-    确保插件更新/重装不会覆盖登录态。取不到 AstrBot 路径时回退到相对 data/dyf（绝对化）。"""
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-
-        target = os.path.join(str(get_astrbot_data_path()), "plugin_data", "douyin_dm_mover")
-    except Exception:
-        target = os.path.abspath(DEFAULT_DATA_DIR)
-    # 迁移：旧版本把会话/设备存在相对 CWD 的 data/dyf，新目录为空时迁移过来，
-    # 避免升级插件后登录态「消失」（session.json/device.json 仍在旧位置）。
-    # 迁移源固定为旧路径字面量，不随 DEFAULT_DATA_DIR 收敛而漂移。
-    old = os.path.abspath(os.path.join("data", "dyf"))
-    if os.path.isdir(old) and old != target:
-        os.makedirs(target, exist_ok=True)
-        for name in ("session.json", "device.json"):
-            src = os.path.join(old, name)
-            dst = os.path.join(target, name)
-            if os.path.isfile(src) and not os.path.isfile(dst):
-                try:
-                    import shutil
-
-                    shutil.copy2(src, dst)
-                except Exception as e:  # 迁移失败不阻断启动
-                    logger.warning(f"[dyf] 登录态迁移 {name} 失败: {e}")
-    return target
-
-
-def _plugin_version() -> str:
-    """插件版本以 metadata.yaml 为唯一来源（避免 main.py 手写版本号漂移）。"""
-    try:
-        meta = os.path.join(_PLUGIN_ROOT, "metadata.yaml")
-        with open(meta, encoding="utf-8") as f:
-            for line in f:
-                if line.strip().startswith("version:"):
-                    return line.split(":", 1)[1].strip().strip("'\"") or "0.0.0"
-    except Exception as e:
-        logger.warning(f"[dyf] 读取 metadata.yaml 版本失败: {e}")
-    return "0.0.0"
-
-
-_PLUGIN_VERSION = _plugin_version()
+_PLUGIN_VERSION = plugin_runtime.plugin_version(_PLUGIN_ROOT)
 
 
 @register(
     "astrbot_plugin_douyin_dm_mover",
     "cyqmq",
-    "把抖音 Bot 账号收到的私信视频/分享卡片，自动搬进指定 QQ 群。",
+    "把抖音账号收到的私信和群消息自动搬到 QQ 群或私聊。",
     _PLUGIN_VERSION,
     "https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover",
 )
-class DouyinForwardPlugin(Star):
+class DouyinMoverPlugin(Star):
+    """抖音私信 → QQ 搬运（2.0）。"""
+
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
-        self._purge_own_modules()
-        self.config = config if config is not None else {}
-        cfg = dict(config or {})
-        cfg.setdefault("_data_dir", _resolve_data_dir())
-        if not cfg.get("sources"):
-            cfg["sources"] = DEFAULT_SOURCES
-        self._cfg = cfg
-        self.gateway = build_gateway(cfg, config_obj=config)
-        self.forward_manager = ForwardManager(context, cfg)
-        self.listener = MessageListener(self.gateway, self.forward_manager)
-        self.logring = LogRing(
-            persist_path=os.path.join(_resolve_data_dir(), "logs.jsonl"),
-            min_level=cfg.get("log_level", "INFO"),
-        )
-        self.dashboard = DashboardApi(context, self.gateway, self.forward_manager, self.logring, config_obj=config)
-        self.dashboard.register()
-        self._tasks: list[asyncio.Task] = []
-
-    def _purge_own_modules(self) -> None:
-        """清理本插件残留模块缓存，确保重载时加载新代码。
-
-        清裸名包（dyf_gateway/dyf_core/dyf_config）与含插件名的主模块键，
-        避免误伤其它插件共享的裸名模块（config/core/utils 等）。
-        """
-        for _k in list(sys.modules):
-            if _is_own_module(_k) or _PLUGIN_MODULE_PREFIX in _k:
-                sys.modules.pop(_k, None)
+        self._config = dict(config or {})
+        self._service = None
 
     # ---- 生命周期 ----
     async def initialize(self) -> None:
-        self.logring.attach()
         try:
-            await self.gateway.start()
-        except Exception as e:
-            logger.error(f"[dyf] 网关启动失败: {e}")
-            return
-        self._tasks = [
-            asyncio.create_task(self.listener.consume_messages()),
-            asyncio.create_task(self.listener.consume_events()),
-            asyncio.create_task(self.forward_manager.retry.run()),
-        ]
-        logger.info("[dyf] 插件已启动")
+            loop = asyncio.get_running_loop()
+            submit = plugin_runtime.make_submitter(loop)
+            self._service = plugin_runtime.build_service(
+                self.context,
+                self._config,
+                submit=submit,
+                plugin_dir=_PLUGIN_ROOT,
+            )
+            register_api(self.context, self._service)
+            self._service.start()
+        except Exception as exc:
+            logger.error(f"[douyin_mover] 插件启动失败：{exc}")
+            service, self._service = self._service, None
+            if service is not None:
+                try:
+                    service.stop()
+                except Exception:  # noqa: S110 - 启动失败后的清理，不能再抛异常
+                    pass
 
     async def terminate(self) -> None:
-        for t in self._tasks:
-            t.cancel()
-        self._tasks.clear()
-        self.logring.detach()
-        try:
-            await self.gateway.stop()
-        except Exception as e:
-            logger.warning(f"[dyf] 停止网关异常: {e}")
+        service, self._service = self._service, None
+        if service is not None:
+            try:
+                service.stop()
+            except Exception as exc:
+                logger.warning(f"[douyin_mover] 停止插件异常：{exc}")
 
     # ---- 命令 ----
     @filter.command_group("dyf")
     def dyf_group(self):
-        """抖音私信转发控制"""
+        """抖音消息搬运：查看状态、登录、发送测试消息、立即补拉"""
 
     @dyf_group.command("status")
     async def dyf_status(self, event: AstrMessageEvent):
+        """查看搬运状态"""
         event.stop_event()
         event.should_call_llm(False)
-        st = self.gateway.auth_state.value
-        uid = getattr(self.gateway, "self_uid", None)
-        sources = self._cfg.get("sources") or {}
-        src = sources.get("douyin", {}) if isinstance(sources, dict) else {}
-        if not isinstance(src, dict):
-            src = {}
-        enabled = src.get("enabled", True)
-        types = src.get("types", {})
-        text = (
-            "【dyf 状态】\n"
-            f"登录态: {st}\n"
-            f"self_uid: {uid or '未设置'}\n"
-            f"抖音来源: {'启用' if enabled else '停用'}\n"
-            f"类型开关: {types or '默认'}\n"
-            f"路由数: {len(self.forward_manager.router.routes)}\n"
-            f"失败缓存: {len(self.forward_manager.cache.get_failed())}"
-        )
+        text = await asyncio.to_thread(plugin_runtime.status_text, self._service)
         yield event.plain_result(text).stop_event()
-
-    @dyf_group.command("uid")
-    async def dyf_uid(self, event: AstrMessageEvent, uid: str = ""):
-        event.stop_event()
-        event.should_call_llm(False)
-        if not uid:
-            yield event.plain_result("用法: /dyf uid <你的数字uid>").stop_event()
-            return
-        try:
-            v = int(uid)
-        except ValueError:
-            yield event.plain_result("uid 必须是数字").stop_event()
-            return
-        await self.gateway.set_self_uid(v)
-        yield event.plain_result(f"已设置并缓存 self_uid = {v}").stop_event()
 
     @dyf_group.command("login")
     async def dyf_login(self, event: AstrMessageEvent):
+        """扫码登录抖音"""
         event.stop_event()
         event.should_call_llm(False)
-        timeout = int(self._cfg.get("login_timeout", 300))
-        asyncio.create_task(self.gateway.login(timeout))
-        yield event.plain_result("开始扫码登录，二维码将推送到告警目标（alert_target）").stop_event()
+        text, image_b64 = await asyncio.to_thread(plugin_runtime.login_text, self._service)
+        if image_b64:
+            from astrbot.api.message_components import Image, Plain
+
+            yield event.chain_result([Plain(text), Image.fromBase64(image_b64)]).stop_event()
+        else:
+            yield event.plain_result(text).stop_event()
+
+    @dyf_group.command("code")
+    async def dyf_code(self, event: AstrMessageEvent, code: str = ""):
+        """提交短信验证码：/dyf code 123456"""
+        event.stop_event()
+        event.should_call_llm(False)
+        text = await asyncio.to_thread(plugin_runtime.submit_code_text, self._service, code)
+        yield event.plain_result(text).stop_event()
 
     @dyf_group.command("logout")
     async def dyf_logout(self, event: AstrMessageEvent):
+        """退出抖音登录"""
         event.stop_event()
         event.should_call_llm(False)
-        await self.gateway.logout()
-        yield event.plain_result("已登出并清除会话").stop_event()
+        text = await asyncio.to_thread(plugin_runtime.logout_text, self._service)
+        yield event.plain_result(text).stop_event()
 
-    @dyf_group.command("mfa")
-    async def dyf_mfa(self, event: AstrMessageEvent, code: str = ""):
+    @dyf_group.command("reconnect")
+    async def dyf_reconnect(self, event: AstrMessageEvent):
+        """重新连接抖音（不用重载插件）"""
         event.stop_event()
         event.should_call_llm(False)
-        if code:
-            self.gateway.submit_mfa_code(code)
-            yield event.plain_result("已提交验证码，等待登录放行").stop_event()
-            return
-        self.gateway.trigger_mfa_send()
-        yield event.plain_result("已触发发送二次验证码；收到后请回复 /dyf mfa <验证码>").stop_event()
+        text = await asyncio.to_thread(plugin_runtime.reconnect_text, self._service)
+        yield event.plain_result(text).stop_event()
 
     @dyf_group.command("test")
     async def dyf_test(self, event: AstrMessageEvent, target: str = ""):
+        """发送一条测试消息：/dyf test 群号"""
         event.stop_event()
         event.should_call_llm(False)
-        t = target or self._cfg.get("default_target_group", "")
-        if not t:
-            yield (
-                event.plain_result("未指定目标。用法: /dyf test <群号> 或在配置填 default_target_group")
-                .stop_event()
-            )
-            return
-        ok, err = await self.forward_manager.sender.send_raw_text(t, "dyf 测试消息")
-        if ok:
-            yield event.plain_result(f"测试消息已发送到 {t}").stop_event()
-        else:
-            yield event.plain_result(f"发送失败: {err}").stop_event()
+        text = await asyncio.to_thread(plugin_runtime.test_text, self._service, target)
+        yield event.plain_result(text).stop_event()
+
+    @dyf_group.command("recover")
+    async def dyf_recover(self, event: AstrMessageEvent):
+        """立即补拉一次（只记录，不转发）"""
+        event.stop_event()
+        event.should_call_llm(False)
+        text = await asyncio.to_thread(plugin_runtime.recover_text, self._service)
+        yield event.plain_result(text).stop_event()

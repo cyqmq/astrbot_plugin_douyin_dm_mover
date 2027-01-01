@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -18,11 +20,12 @@ from typing import Any
 
 from ..core.model import QrCodeInfo, RecoveryReport, SourceStatus
 from ._log import logger
-from .alemonjs import DouyinHttpPy
+from .alemonjs import DouyinHttpPy, fetch_friend_list
 from .auth import CodeWaiter, LoginFlow, friendly_login_error
 from .converter import MessageConverter
 from .detector import AuthFailureDetector
 from .frontier import DESKTOP_PC_UA
+from .group import fetch_group_list
 from .names import NameResolver
 from .receiver import Receiver
 from .session import SessionStore, resolve_device_id
@@ -221,6 +224,193 @@ class DouyinSourceImpl:
         if recv is None:
             return None
         return recv.recover_now()
+
+    # ------------------------------------------------------------------
+    # 端口扩展：重连 / 补拉设置热更新 / 状态快照 / 好友与群列表（只读）
+    # ------------------------------------------------------------------
+    def reconnect(self) -> bool:
+        """重新连接抖音（不重载插件）：重新读取已保存会话并重启接收器。"""
+        with self._lock:
+            if not self._started:
+                return False
+        data = self._session.load()
+        if not (data and self._session.has_valid()):
+            with self._lock:
+                self._state = "needs_login"
+                self._last_error = "还没有登录，请扫码登录"
+            self._notify_status()
+            return False
+        self._stop_receiver()
+        with self._lock:
+            if not self._started:
+                return False
+            self._apply_session_locked(data)
+            self._state = "online"
+            self._last_error = ""
+        self._start_receiver()
+        self._notify_status()
+        return True
+
+    def update_recovery_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        conversations: int | None = None,
+        messages: int | None = None,
+    ) -> None:
+        """补拉设置热更新（改设置立即生效）：已有接收器时同步改掉它的设置。"""
+        with self._lock:
+            if enabled is not None:
+                self._recover_enabled = bool(enabled)
+            if conversations is not None:
+                self._recover_conversations = max(1, int(conversations or 50))
+            if messages is not None:
+                self._recover_messages = max(1, int(messages or 50))
+            recv = self._receiver
+            values = (self._recover_enabled, self._recover_conversations, self._recover_messages)
+        if recv is not None:
+            try:
+                recv.update_recovery_settings(
+                    enabled=values[0],
+                    conversations=values[1],
+                    messages=values[2],
+                )
+            except Exception as exc:
+                logger.debug("补拉设置热更新失败: %s", exc)
+
+    def receiver_snapshot(self) -> dict[str, Any]:
+        """接收器状态快照（没有接收器时返回空字典）。"""
+        with self._lock:
+            recv = self._receiver
+        if recv is None:
+            return {}
+        try:
+            snap = recv.snapshot()
+        except Exception:
+            return {}
+        return dict(snap) if isinstance(snap, dict) else {}
+
+    def friends(self) -> dict[str, Any]:
+        """读取抖音好友列表（只读）；网络失败时退回上次缓存。"""
+        cache_path = os.path.join(self._data_dir, "friends_cache.json")
+        cached = _friend_rows(_load_cache(cache_path).get("friends"))
+        with self._lock:
+            http = self._http
+        if http is None:
+            if cached:
+                return {
+                    "ok": True,
+                    "friends": cached,
+                    "detail": "还没有登录抖音，显示的是上次的好友列表",
+                }
+            return {"ok": False, "friends": [], "detail": "还没有登录抖音，登录后才能读取好友"}
+        try:
+            raw = fetch_friend_list(http)
+        except Exception as exc:
+            logger.warning("读取抖音好友列表失败: %s", exc)
+            if cached:
+                return {
+                    "ok": True,
+                    "friends": cached,
+                    "detail": "读取好友列表失败，显示的是上次的列表",
+                }
+            return {"ok": False, "friends": [], "detail": "读取好友列表失败，请稍后再试"}
+        rows = _friend_rows(raw)
+        _write_cache(cache_path, {"ts": self._clock(), "friends": rows})
+        for row in rows:
+            self._names.remember_friend(row["uid"], row.get("remark_name") or row.get("nickname") or "")
+        return {"ok": True, "friends": rows}
+
+    def groups(self) -> dict[str, Any]:
+        """读取抖音群聊与成员（只读）；网络失败时退回上次缓存。"""
+        cache_path = os.path.join(self._data_dir, "groups_cache.json")
+        cached = _group_rows(_load_cache(cache_path).get("groups"))
+        with self._lock:
+            http = self._http
+            device_id = self._device_id
+        if http is None or not device_id:
+            if cached:
+                return {
+                    "ok": True,
+                    "groups": cached,
+                    "detail": "还没有登录抖音，显示的是上次的群列表",
+                }
+            return {"ok": False, "groups": [], "detail": "还没有登录抖音，登录后才能读取群聊"}
+        try:
+            raw = fetch_group_list(http, device_id)
+        except Exception as exc:
+            logger.warning("读取抖音群列表失败: %s", exc)
+            if cached:
+                return {
+                    "ok": True,
+                    "groups": cached,
+                    "detail": "读取群列表失败，显示的是上次的列表",
+                }
+            return {"ok": False, "groups": [], "detail": "读取群列表失败，请稍后再试"}
+
+        groups: list[dict[str, Any]] = []
+        sec_uids: list[str] = []
+        for item in raw or []:
+            if not isinstance(item, dict):
+                continue
+            gid = str(item.get("group_id") or "")
+            if not gid:
+                continue
+            members: list[dict[str, Any]] = []
+            for m in item.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
+                uid = str(m.get("uid") or "")
+                if not uid:
+                    continue
+                sec_uid = str(m.get("sec_uid") or "")
+                if sec_uid:
+                    sec_uids.append(sec_uid)
+                members.append(
+                    {
+                        "uid": uid,
+                        "nickname": "",
+                        "role": int(m.get("role") or 0),
+                        "_sec_uid": sec_uid,
+                    }
+                )
+            groups.append(
+                {
+                    "group_id": gid,
+                    "name": str(item.get("name") or ""),
+                    "member_count": len(members) or int(item.get("member_count") or 0),
+                    "members": members,
+                }
+            )
+        # 成员昵称：好友缓存优先；剩下的按 sec_uid 批量查一次
+        self._names.prefetch(sec_uids)
+        for group in groups:
+            for member in group["members"]:
+                sec_uid = str(member.pop("_sec_uid", "") or "")
+                name = ""
+                try:
+                    name = self._names.nickname(member["uid"], sec_uid) or ""
+                except Exception:
+                    name = ""
+                member["nickname"] = name
+            if group["name"]:
+                self._names.remember_group(group["group_id"], group["name"])
+        _write_cache(
+            cache_path,
+            {
+                "ts": self._clock(),
+                "groups": [
+                    {
+                        "group_id": g["group_id"],
+                        "name": g["name"],
+                        "member_count": g["member_count"],
+                        "members": g["members"],
+                    }
+                    for g in groups
+                ],
+            },
+        )
+        return {"ok": True, "groups": groups}
 
     # ------------------------------------------------------------------
     # 会话与接收
@@ -474,6 +664,81 @@ class DouyinSourceImpl:
             listener.on_status(status)
         except Exception as exc:
             logger.debug("on_status 回调异常: %s", exc)
+
+
+def _load_cache(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_cache(path: str, data: dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as exc:
+        logger.debug("写缓存 %s 失败: %s", os.path.basename(path), exc)
+
+
+def _friend_rows(items: Any) -> list[dict[str, str]]:
+    """好友条目归一化：只留 uid / nickname / remark_name（不给界面露其它字段）。"""
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        uid = str(item.get("uid") or item.get("user_id") or "")
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        rows.append(
+            {
+                "uid": uid,
+                "nickname": str(item.get("nickname") or item.get("nick_name") or ""),
+                "remark_name": str(item.get("remark_name") or ""),
+            }
+        )
+    return rows
+
+
+def _group_rows(items: Any) -> list[dict[str, Any]]:
+    """群聊缓存归一化：{group_id, name, member_count, members:[{uid, nickname, role}]}。"""
+    rows: list[dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        gid = str(item.get("group_id") or "")
+        if not gid:
+            continue
+        members: list[dict[str, Any]] = []
+        for m in item.get("members") or []:
+            if not isinstance(m, dict):
+                continue
+            uid = str(m.get("uid") or "")
+            if not uid:
+                continue
+            members.append(
+                {
+                    "uid": uid,
+                    "nickname": str(m.get("nickname") or ""),
+                    "role": int(m.get("role") or 0),
+                }
+            )
+        rows.append(
+            {
+                "group_id": gid,
+                "name": str(item.get("name") or ""),
+                "member_count": len(members) or int(item.get("member_count") or 0),
+                "members": members,
+            }
+        )
+    return rows
 
 
 __all__ = ["DouyinSourceImpl"]

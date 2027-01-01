@@ -543,6 +543,35 @@ class Receiver:
         finally:
             self._sync_lock.release()
 
+    def update_recovery_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        conversations: int | None = None,
+        messages: int | None = None,
+    ) -> None:
+        """补拉设置热更新（改设置后立即生效）：同步改接收器与同步器上的设置。"""
+        with self._lock:
+            if enabled is not None:
+                self._recover_enabled = bool(enabled)
+            if conversations is not None:
+                self._recover_conversations = max(1, min(50, int(conversations or 50)))
+            if messages is not None:
+                self._recover_messages = max(1, min(50, int(messages or 50)))
+            sync = self._sync
+            pairs = (
+                ("recover_enabled", self._recover_enabled),
+                ("recover_conversations", self._recover_conversations),
+                ("recover_messages", self._recover_messages),
+            )
+        if sync is None:
+            return
+        for attr, value in pairs:
+            try:
+                setattr(sync, attr, value)
+            except Exception:
+                continue
+
     # ------------------------------------------------------------------
     # 看门狗
     # ------------------------------------------------------------------

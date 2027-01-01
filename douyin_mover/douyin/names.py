@@ -95,6 +95,38 @@ class NameResolver:
                 self._groups[str(group_id)] = str(name)
 
     # ---- 查询 ----
+    def prefetch(self, sec_uids: list[str]) -> None:
+        """批量补全昵称（一次网络请求，最多 50 个；失败忽略，下次再试）。"""
+        need: list[str] = []
+        for raw in sec_uids or []:
+            sec_uid = str(raw or "")
+            if not sec_uid or sec_uid in need:
+                continue
+            cached = self._cache.get(sec_uid)
+            if cached and cached.get("nickname"):
+                continue
+            need.append(sec_uid)
+        if not need:
+            return
+        try:
+            http = self._http_provider()
+        except Exception:
+            http = None
+        device_id = str(self._device_id_provider() or "")
+        if http is None or not device_id.isdigit():
+            return
+        try:
+            fetch_user_info(
+                http,
+                device_id,
+                str(getattr(http, "guid", "") or ""),
+                need[:50],
+                self._cache,
+                timeout=self._network_timeout,
+            )
+        except Exception:
+            return
+
     def nickname(self, uid, sec_uid: str = "") -> str:
         uid_s = str(uid or "")
         if not uid_s:
