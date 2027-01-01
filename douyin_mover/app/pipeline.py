@@ -1,4 +1,4 @@
-"""消息流水线（应用层胶水）：来源事件 → 去重 → 规则命中 → 内置排版 → 入队；并记录活动、发告警。
+"""消息流水线（应用层胶水）：来源事件 → 去重 → 规则命中 → 模板排版 → 入队；并记录活动、发告警。
 
 同时实现来源监听器的三个回调（on_message / on_status / on_recovered），来源适配器只需要
 把事件交给它；投递结果（on_delivery_result）直接绑到投递线程的 on_result 上。
@@ -7,6 +7,9 @@
 - 补拉回来的历史消息不转发（只记去重键；补拉报告单独记一条活动）；
 - 没有任何内容可发的消息（例如空图片）直接跳过；
 - 同一条消息 × 同一个目标只入队一次（重复命中、重复投递都被队列挡掉）；
+- 每个「规则 + 目标」可以用自己的模板（规则里指定的 → 目标默认模板 → 内置默认模板）；
+- 计数口径（见 app/activity.py）：收到 / 已转发 / 部分成功 / 失败按消息级统计，
+  未命中规则 / 去重 / 空内容单独计为「跳过」；
 - 发送由投递线程（delivery.worker）完成，这里不碰网络、不阻塞。
 
 规则与设置支持传函数（每次现取），这样改完规则 / 设置不用重建流水线就能生效。
@@ -24,9 +27,11 @@ from ..core import policy, router
 from ..core.model import (
     ACCOUNT_STATE_TEXT,
     MESSAGE_KIND_TEXT,
+    SKIP_REASON_TEXT,
     DeliveryJob,
     IncomingMessage,
     RecoveryReport,
+    RenderedMessage,
     Route,
     SourceStatus,
     TargetRef,
@@ -54,6 +59,7 @@ class Pipeline:
         routes: list[Route] | Callable[[], list[Route]],
         *,
         max_length: int | Callable[[], int] = DEFAULT_MAX_LENGTH,
+        render: Callable[[IncomingMessage, TargetRef, str], RenderedMessage | None] | None = None,
         dedupe: DedupeWindow | None = None,
         activity: ActivityLog | None = None,
         notifier: Any = None,
@@ -65,6 +71,7 @@ class Pipeline:
         self._queue = queue
         self._routes = routes
         self._max_length = max_length
+        self._render = render
         self._dedupe = dedupe
         self._activity = activity
         self._notifier = notifier
@@ -75,6 +82,20 @@ class Pipeline:
         self._since_prune = 0
         self._last_state = ""
         self._last_state_error = ""
+
+    def _render_now(self, msg: IncomingMessage, target: TargetRef, template_id: str) -> RenderedMessage | None:
+        """按「这个目标在这条规则里用的模板」排版；没有自定义渲染器时用内置默认格式。"""
+        if self._render is None:
+            return fmt.format_message(msg, max_length=self._max_length_now())
+        return self._render(msg, target, template_id)
+
+    def _count(self, name: str, amount: int, ts: float | None = None) -> None:
+        if self._activity is None or not amount:
+            return
+        try:
+            self._activity.add_counter(name, int(amount), ts=ts)
+        except Exception:
+            logger.warning("[douyin_mover] 写计数失败", exc_info=True)
 
     def _routes_now(self) -> list[Route]:
         value = self._routes() if callable(self._routes) else self._routes
@@ -93,21 +114,37 @@ class Pipeline:
     def handle(self, msg: IncomingMessage) -> list[DeliveryJob]:
         """处理一条消息，返回本次新入队的任务（已过滤 / 无命中 / 重复时为空列表）。"""
         now = float(self._clock())
-        if self._dedupe is not None and not self._dedupe.check_and_remember(policy.dedupe_key(msg), now):
-            if self._activity is not None:
-                self._activity.add_counter("duplicates")
-            return []
         if not policy.is_forwardable(msg):
+            # 补拉回来的历史消息：只记去重键，不转发、不计入实时收到（补回数量由 on_recovered 记录）
+            if self._dedupe is not None:
+                self._dedupe.check_and_remember(policy.dedupe_key(msg), now)
             return []
-        rendered = fmt.format_message(msg, max_length=self._max_length_now())
-        if rendered is None:
+        self._count("received", 1, now)
+        if self._dedupe is not None and not self._dedupe.check_and_remember(policy.dedupe_key(msg), now):
+            self._count("duplicates", 1, now)
+            self._record_skip(msg, "duplicate")
             return []
         hits = router.resolve(msg, self._routes_now())
+        if not hits:
+            self._count("skipped_no_rule", 1, now)
+            self._record_skip(msg, "no_rule")
+            self._maybe_prune(now)
+            return []
         jobs: list[DeliveryJob] = []
+        rendered_count = 0
         for hit in hits:
+            rendered = self._render_now(msg, hit.target, hit.route.template_for(hit.target))
+            if rendered is None:
+                continue
+            rendered_count += 1
             job = self._queue.enqueue(msg.id, hit.route.id, hit.target, [rendered])
             if job is not None:
                 jobs.append(job)
+        if not rendered_count:
+            self._count("skipped_empty", 1, now)
+            self._record_skip(msg, "empty")
+            self._maybe_prune(now)
+            return []
         self._record_received(msg, hits, jobs)
         if jobs and self._on_enqueued is not None:
             try:
@@ -132,13 +169,32 @@ class Pipeline:
         }
         if ok:
             self._record("forwarded", True, f"消息已发到 {target}", detail)
+        else:
+            detail["error"] = str(error or "")
+            self._record("failed", False, f"发送失败（{target}）：{error}", detail)
+            self._alert(
+                f"dead:{detail['target']}",
+                dead_letter_text(job, error, platform_name=self._platform_name_of(job.target)),
+            )
+        self._apply_outcome(job.message_id, policy.target_key(job.target), ok)
+
+    def _apply_outcome(self, message_id: str, target_key: str, ok: bool) -> None:
+        """消息级结果计数：所有目标成功 = 已转发；部分成功 = 部分成功；全部失败 = 发送失败。
+
+        同一条消息重试成功后结果会变化（失败 → 已转发），计数做对应加减，保证数字能对上。
+        """
+        try:
+            change = self._queue.record_outcome(message_id, target_key, ok, now=self._clock())
+        except Exception:
+            logger.warning("[douyin_mover] 记录消息结果失败", exc_info=True)
             return
-        detail["error"] = str(error or "")
-        self._record("failed", False, f"发送失败（{target}）：{error}", detail)
-        self._alert(
-            f"dead:{detail['target']}",
-            dead_letter_text(job, error, platform_name=self._platform_name_of(job.target)),
-        )
+        if change is None:
+            return
+        prev, new = change
+        now = float(self._clock())
+        if prev in ("forwarded", "partial", "failed"):
+            self._count(prev, -1, now)
+        self._count(new, 1, now)
 
     def on_target_recovered(self, target: TargetRef, failures: int) -> None:
         """某个目标从连续失败中恢复：记一条「状态变化」，清掉失败告警的冷却并发一条恢复提醒。"""
@@ -194,13 +250,16 @@ class Pipeline:
 
     def on_recovered(self, report: RecoveryReport) -> None:
         """断线补拉报告：只记录并分析原因（补回的消息不转发）。"""
+        when = report.ts if report.ts else None
+        recovered = max(0, int(report.recovered or 0))
+        if report.ok and recovered:
+            self._count("recovered", recovered, when)
         self._record(
             "recovered",
             report.ok,
             report.summary(),
             recovery_detail(report),
-            ts=report.ts if report.ts else None,
-            count=max(0, int(report.recovered or 0)),
+            ts=when,
         )
 
     def prune(self, now: float | None = None) -> int:
@@ -256,6 +315,24 @@ class Pipeline:
 
     def _target_text(self, target: TargetRef) -> str:
         return target_text(target, self._platform_name_of(target))
+
+    def _record_skip(self, msg: IncomingMessage, reason: str) -> None:
+        source = _source_text(msg)
+        kind = MESSAGE_KIND_TEXT.get(msg.kind, "消息")
+        why = SKIP_REASON_TEXT.get(reason, "已跳过")
+        detail = {
+            "message_id": msg.id,
+            "kind": msg.kind,
+            "reason": reason,
+            "reason_text": why,
+            "source": {
+                "kind": msg.source.kind,
+                "chat_id": msg.source.chat_id,
+                "chat_name": msg.source.chat_name,
+                "sender_name": msg.source.sender_name,
+            },
+        }
+        self._record("skipped", True, f"收到 {source} 的 {kind}，{why}，已跳过", detail)
 
     def _record_received(self, msg: IncomingMessage, hits: list[Any], jobs: list[DeliveryJob]) -> None:
         source = _source_text(msg)

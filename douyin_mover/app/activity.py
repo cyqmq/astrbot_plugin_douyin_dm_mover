@@ -1,7 +1,15 @@
-"""活动记录：最近搬了什么 / 哪条失败及原因 / 补回情况 / 状态变化。
+"""活动记录与计数：最近搬了什么 / 哪条失败及原因 / 补回情况 / 状态变化 / 跳过。
 
-- 存在 state.db 的 activity 表里，重启不丢；环形保留最近 500 条（旧的自动清掉）；
-- 每次记录同时累加计数（收到 / 已转发 / 失败 / 补回），供状态接口展示；
+- 活动记录存在 state.db 的 activity 表里，重启不丢；环形保留最近 500 条（旧的自动清掉）；
+- 计数同时写两份：kv 里的累计值（总计）和 metrics_daily 里的按天值（「今日」按服务器本地日期 0 点重置）；
+- 时间戳统一存 UTC 秒（float），「今日」由服务器本地日期派生；
+- 口径（与接口文档一致）：
+    received  实时入站消息数（不含断线补回，含被去重/未命中跳过的）
+    forwarded 消息级：所有目标都发送成功
+    partial   消息级：部分目标成功、部分目标失败
+    failed    消息级：所有目标都失败（忽略仍计入失败）
+    recovered 断线补回的消息数（只记录不转发）
+    skipped_* 跳过的消息：no_rule（没有规则命中）/ duplicate（去重）/ empty（没有可发送的内容）
 - 面向用户的文字全部是普通中文，界面直接显示即可。
 """
 
@@ -10,6 +18,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from ..core.model import (
@@ -21,19 +30,32 @@ from ..core.model import (
 from ..store import Store
 
 __all__ = [
+    "AUTO_COUNTER_KINDS",
     "COUNTER_KINDS",
     "ActivityLog",
+    "day_key",
     "event_to_dict",
     "kind_text",
     "recovery_detail",
 ]
 
 MAX_EVENTS = 500
+# 旧接口的累计计数（今日/总计拆分见 metrics）
 COUNTER_KINDS = ("received", "forwarded", "failed", "recovered")
+# 记录活动时自动加一的计数：全部计数都由调用方按口径显式累加（消息级结果不会因多个目标重复计数）
+AUTO_COUNTER_KINDS: tuple[str, ...] = ()
 
 
 def kind_text(kind: str) -> str:
     return ACTIVITY_KIND_TEXT.get(kind, "其他")
+
+
+def day_key(ts: float) -> str:
+    """时间戳 → 服务器本地日期（YYYY-MM-DD），用于「今日」聚合。"""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        return datetime.now().strftime("%Y-%m-%d")
 
 
 def event_to_dict(event: ActivityEvent) -> dict[str, Any]:
@@ -74,7 +96,7 @@ def _like_escape(text: str) -> str:
 
 
 class ActivityLog:
-    """活动记录的读写（SQLite）。"""
+    """活动记录与计数（SQLite）。"""
 
     def __init__(self, store: Store, *, limit: int = MAX_EVENTS, clock: Callable[[], float] = time.time):
         self._store = store
@@ -95,7 +117,7 @@ class ActivityLog:
         ts: float | None = None,
         count: int = 1,
     ) -> ActivityEvent:
-        """记一条活动，并把对应计数加上 count（只有计数器里的类型才加）。"""
+        """记一条活动；收到 / 补回自动计数，其余计数由调用方按口径显式累加。"""
         if kind not in ACTIVITY_KINDS:
             kind = "state"
         when = float(self._clock() if ts is None else ts)
@@ -111,16 +133,17 @@ class ActivityLog:
                 "(SELECT id FROM activity ORDER BY id DESC LIMIT ?)",
                 (self._limit,),
             )
-            if kind in COUNTER_KINDS and count:
-                self._add_counter(conn, kind, count)
+            if kind in AUTO_COUNTER_KINDS and count:
+                self._add_counter(conn, kind, count, when)
         return ActivityEvent(ts=when, kind=kind, ok=bool(ok), summary=summary_text, detail=data)
 
-    def add_counter(self, name: str, count: int = 1) -> int:
-        """单独累加一个计数（比如去重跳过的条数），返回累加后的值。"""
+    def add_counter(self, name: str, count: int = 1, *, ts: float | None = None) -> int:
+        """累加一个计数（总计 + 当天），返回累加后的总计值。count 可以为负（重试成功后修正结果）。"""
+        when = float(self._clock() if ts is None else ts)
         with self._store.transaction() as conn:
-            return self._add_counter(conn, str(name), int(count))
+            return self._add_counter(conn, str(name), int(count), when)
 
-    def _add_counter(self, conn: Any, name: str, count: int) -> int:
+    def _add_counter(self, conn: Any, name: str, count: int, ts: float) -> int:
         key = f"counter.{name}"
         row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         value = (_to_int(row["value"]) if row is not None else 0) + int(count)
@@ -128,10 +151,22 @@ class ActivityLog:
             "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, str(value)),
         )
+        day = day_key(ts)
+        conn.execute(
+            "INSERT INTO metrics_daily (day, name, value) VALUES (?, ?, ?) "
+            "ON CONFLICT(day, name) DO UPDATE SET value = metrics_daily.value + excluded.value",
+            (day, str(name), int(count)),
+        )
         return value
 
     def counter(self, name: str) -> int:
         return _to_int(self._store.get_kv(f"counter.{name}", "0"))
+
+    def today(self, name: str, *, day: str | None = None) -> int:
+        """某个计数在指定本地日期（默认今天）的值。"""
+        key = day or day_key(self._clock())
+        rows = self._store.query("SELECT value FROM metrics_daily WHERE day = ? AND name = ?", (key, str(name)))
+        return _to_int(rows[0]["value"]) if rows else 0
 
     def counters(self) -> dict[str, int]:
         """状态接口用的累计计数：收到 / 已转发 / 失败 / 补回。"""

@@ -28,11 +28,16 @@ from douyin_mover.core.model import (
 from douyin_mover.delivery.ports import PlatformInfo
 from douyin_mover.delivery.sender import AstrBotQqSink
 from douyin_mover.douyin.source import DouyinSourceImpl
+from douyin_mover.migrate import target_resource_id
 from tests.helpers import FakeContext
 from tests.v2_fakes import FakeNotifier, FakeSink, FakeSource
 
 GROUP = {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "123"}
 GROUP2 = {"adapter_id": "aiocqhttp", "kind": "group", "target_id": "456"}
+T1 = target_resource_id("aiocqhttp", "group", "123")
+T2 = target_resource_id("aiocqhttp", "group", "456")
+REF1 = {"target_id": T1, "template_id": ""}
+REF2 = {"target_id": T2, "template_id": ""}
 PLATFORMS = [PlatformInfo(id="aiocqhttp", name="NapCat", type="aiocqhttp")]
 
 
@@ -154,12 +159,12 @@ def test_config_defaults_when_missing(tmp_path):
 
 def test_config_save_and_load_roundtrip(tmp_path):
     store = ConfigStore(str(tmp_path))
-    saved = store.save_routes([route_dict()])
+    saved = store.save_routes([route_dict(targets=[dict(REF1)])])
     assert saved[0].id == "r1"
-    assert store.load_routes()[0].to_dict() == route_dict()
+    assert store.load_routes()[0].to_dict() == route_dict(targets=[dict(REF1)])
     payload = json.loads(store.rules_path.read_text(encoding="utf-8"))
     assert payload["version"] == 1
-    assert payload["routes"][0]["targets"] == [GROUP]
+    assert payload["routes"][0]["targets"] == [REF1]
 
     merged = store.save_settings({"rate_limit_global_per_min": 12, "log_level": "DEBUG"})
     assert merged["rate_limit_global_per_min"] == 12
@@ -321,7 +326,7 @@ def test_service_start_status_and_stop(make_service):
     assert status["receiver"]["duplicates"] == 0
     assert status["receiver"]["errors"] == 1
     assert status["receiver"]["reconnects"] == 2
-    assert status["queue"] == {"pending": 0, "failed": 0}
+    assert status["queue"] == {"pending": 0, "failed": 0, "ignored": 0, "retrying": 0}
     assert status["counters"] == {"received": 0, "forwarded": 0, "failed": 0, "recovered": 0}
     svc.stop()
     assert source.stopped is True
@@ -348,7 +353,9 @@ def test_service_duplicates_counter_shows_in_status(make_service):
     svc.source.emit(make_msg(id="c1:m1"))  # 去重窗口内重复
     status = svc.status()
     assert status["receiver"]["duplicates"] == 1
-    assert status["counters"]["received"] == 1
+    # 收到 = 实时入站（重复消息也算收到），重复的那条另外记在「跳过」里
+    assert status["counters"]["received"] == 2
+    assert status["metrics"]["total"]["skipped_duplicate"] == 1
     assert status["queue"]["pending"] == 1
 
 
@@ -378,7 +385,7 @@ def test_service_save_rules_validates_and_returns_issues(make_service):
     assert "2" in good["detail"]
     rules = svc.rules()["rules"]
     assert [r["id"] for r in rules] == ["r1", "r2"]
-    assert rules[0]["targets"] == [GROUP]
+    assert rules[0]["targets"] == [REF1]
     # 落盘了：重新打开配置也能读到
     assert [r.id for r in ConfigStore(str(svc.config.data_dir)).load_routes()] == ["r1", "r2"]
 
@@ -582,7 +589,7 @@ def test_service_auto_migration_from_legacy_config(tmp_path, make_service):
     rules = svc.rules()["rules"]
     assert [r["id"] for r in rules] == ["old1", "route_fallback"]
     assert rules[1]["fallback"] is True
-    assert rules[0]["targets"] == [GROUP]
+    assert rules[0]["targets"] == [REF1]
     settings = svc.settings()["settings"]
     assert settings["dedupe_window_seconds"] == 300
     assert settings["rate_limit_global_per_min"] == 0
@@ -722,6 +729,21 @@ def test_api_registers_all_routes():
         ("douyin_dm_mover/rules", "GET"),
         ("douyin_dm_mover/rules", "PUT"),
         ("douyin_dm_mover/rules", "POST"),
+        ("douyin_dm_mover/targets", "GET"),
+        ("douyin_dm_mover/targets", "PUT"),
+        ("douyin_dm_mover/targets", "POST"),
+        ("douyin_dm_mover/targets/delete", "POST"),
+        ("douyin_dm_mover/targets/test", "POST"),
+        ("douyin_dm_mover/templates", "GET"),
+        ("douyin_dm_mover/templates", "PUT"),
+        ("douyin_dm_mover/templates", "POST"),
+        ("douyin_dm_mover/templates/delete", "POST"),
+        ("douyin_dm_mover/templates/preview", "POST"),
+        ("douyin_dm_mover/pending", "GET"),
+        ("douyin_dm_mover/pending/retry", "POST"),
+        ("douyin_dm_mover/pending/ignore", "POST"),
+        ("douyin_dm_mover/pending/retry_all", "POST"),
+        ("douyin_dm_mover/metrics", "GET"),
         ("douyin_dm_mover/settings", "GET"),
         ("douyin_dm_mover/settings", "PUT"),
         ("douyin_dm_mover/settings", "POST"),
@@ -915,7 +937,46 @@ def test_api_errors_become_chinese_failure_without_raising(web):
         def rules(self):
             raise RuntimeError("boom")
 
-        def save_rules(self, raw):
+        def save_rules(self, raw, **kwargs):
+            raise RuntimeError("boom")
+
+        def targets(self):
+            raise RuntimeError("boom")
+
+        def save_target(self, raw):
+            raise RuntimeError("boom")
+
+        def delete_target(self, target_id):
+            raise RuntimeError("boom")
+
+        def test_target(self, target_id):
+            raise RuntimeError("boom")
+
+        def templates(self):
+            raise RuntimeError("boom")
+
+        def save_template(self, raw):
+            raise RuntimeError("boom")
+
+        def delete_template(self, template_id):
+            raise RuntimeError("boom")
+
+        def preview_template(self, raw=None, **kwargs):
+            raise RuntimeError("boom")
+
+        def pending(self):
+            raise RuntimeError("boom")
+
+        def retry_pending(self, item_id):
+            raise RuntimeError("boom")
+
+        def ignore_pending(self, item_id):
+            raise RuntimeError("boom")
+
+        def retry_all_pending(self):
+            raise RuntimeError("boom")
+
+        def metrics(self):
             raise RuntimeError("boom")
 
         def settings(self):

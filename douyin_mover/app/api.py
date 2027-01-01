@@ -2,10 +2,10 @@
 
 - 每个接口都是 async 函数，返回 dict（AstrBot 自动转成 JSON）；
 - 统一返回：成功 { "ok": true, ... }，失败 { "ok": false, "detail": "中文说明" }；
-- 可能阻塞的操作（扫码登录、补拉、读写抖音列表、退出登录、重连）放到线程里跑，不堵 AstrBot 事件循环；
+- 可能阻塞的操作（扫码登录、补拉、读写抖音列表、退出登录、重连、测试发送）放到线程里跑，不堵 AstrBot 事件循环；
 - 读查询参数兼容新旧 AstrBot：新版 `request.query`，旧版 `request.args`；
 - 接口内任何异常都只记日志并返回中文提示，不把异常抛给 AstrBot；
-- 规则与设置的保存同时接受 POST 和 PUT：AstrBot 插件页面的页面桥只支持 GET/POST（POST 带 JSON 请求体）。
+- 规则 / 设置 / 目标 / 模板的保存同时接受 POST 和 PUT：AstrBot 插件页面的页面桥只支持 GET/POST（POST 带 JSON 请求体）。
 """
 
 from __future__ import annotations
@@ -29,6 +29,19 @@ ROUTE_TABLE: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("account/reconnect", ("POST",), "post_account_reconnect", "重新连接抖音"),
     ("rules", ("GET",), "get_rules", "读取搬运规则"),
     ("rules", ("POST", "PUT"), "put_rules", "保存搬运规则"),
+    ("targets", ("GET",), "get_targets", "读取 QQ 目标"),
+    ("targets", ("POST", "PUT"), "put_target", "保存 QQ 目标"),
+    ("targets/delete", ("POST",), "post_target_delete", "删除 QQ 目标"),
+    ("targets/test", ("POST",), "post_target_test", "测试发送到 QQ 目标"),
+    ("templates", ("GET",), "get_templates", "读取消息模板"),
+    ("templates", ("POST", "PUT"), "put_template", "保存消息模板"),
+    ("templates/delete", ("POST",), "post_template_delete", "删除消息模板"),
+    ("templates/preview", ("POST",), "post_template_preview", "预览消息模板"),
+    ("pending", ("GET",), "get_pending", "查看待处理事项"),
+    ("pending/retry", ("POST",), "post_pending_retry", "立即重试失败的发送"),
+    ("pending/ignore", ("POST",), "post_pending_ignore", "忽略待处理事项"),
+    ("pending/retry_all", ("POST",), "post_pending_retry_all", "批量重试失败的发送"),
+    ("metrics", ("GET",), "get_metrics", "查看转发指标"),
     ("settings", ("GET",), "get_settings", "读取设置"),
     ("settings", ("POST", "PUT"), "put_settings", "保存设置"),
     ("activity", ("GET",), "get_activity", "查看最近搬运记录"),
@@ -78,7 +91,57 @@ def _build_handlers(service: Any) -> dict[str, Any]:
 
     async def put_rules() -> dict[str, Any]:
         body = await _json_body()
-        return _safe(lambda: service.save_rules(body.get("rules")))
+        return _safe(lambda: service.save_rules(body.get("rules"), mode=str(body.get("mode") or "enable")))
+
+    async def get_targets() -> dict[str, Any]:
+        return _safe(service.targets)
+
+    async def put_target() -> dict[str, Any]:
+        body = await _json_body()
+        raw = body.get("target") if isinstance(body.get("target"), dict) else body
+        return _safe(lambda: service.save_target(raw))
+
+    async def post_target_delete() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.delete_target(body.get("id") or body.get("target_id")))
+
+    async def post_target_test() -> dict[str, Any]:
+        body = await _json_body()
+        return await _call(lambda: service.test_target(body.get("id") or body.get("target_id")))
+
+    async def get_templates() -> dict[str, Any]:
+        return _safe(service.templates)
+
+    async def put_template() -> dict[str, Any]:
+        body = await _json_body()
+        raw = body.get("template") if isinstance(body.get("template"), dict) else body
+        return _safe(lambda: service.save_template(raw))
+
+    async def post_template_delete() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.delete_template(body.get("id") or body.get("template_id")))
+
+    async def post_template_preview() -> dict[str, Any]:
+        body = await _json_body()
+        raw = body.get("template") if isinstance(body.get("template"), dict) else body
+        return _safe(lambda: service.preview_template(raw, sample=body.get("sample")))
+
+    async def get_pending() -> dict[str, Any]:
+        return _safe(service.pending)
+
+    async def post_pending_retry() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.retry_pending(body.get("id")))
+
+    async def post_pending_ignore() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.ignore_pending(body.get("id")))
+
+    async def post_pending_retry_all() -> dict[str, Any]:
+        return _safe(service.retry_all_pending)
+
+    async def get_metrics() -> dict[str, Any]:
+        return _safe(service.metrics)
 
     async def get_settings() -> dict[str, Any]:
         return _safe(service.settings)
@@ -114,8 +177,9 @@ def _build_handlers(service: Any) -> dict[str, Any]:
     async def post_test_send() -> dict[str, Any]:
         body = await _json_body()
         target = body.get("target", "")
+        target_id = str(body.get("target_id") or body.get("id") or "")
         try:
-            ok, detail = await asyncio.to_thread(service.send_test, target)
+            ok, detail = await asyncio.to_thread(service.send_test, target, target_id=target_id)
         except Exception:
             logger.exception("[douyin_mover] 控制台接口处理失败")
             return dict(_BAD_RESULT)
@@ -141,6 +205,19 @@ def _build_handlers(service: Any) -> dict[str, Any]:
         "post_account_reconnect": post_account_reconnect,
         "get_rules": get_rules,
         "put_rules": put_rules,
+        "get_targets": get_targets,
+        "put_target": put_target,
+        "post_target_delete": post_target_delete,
+        "post_target_test": post_target_test,
+        "get_templates": get_templates,
+        "put_template": put_template,
+        "post_template_delete": post_template_delete,
+        "post_template_preview": post_template_preview,
+        "get_pending": get_pending,
+        "post_pending_retry": post_pending_retry,
+        "post_pending_ignore": post_pending_ignore,
+        "post_pending_retry_all": post_pending_retry_all,
+        "get_metrics": get_metrics,
         "get_settings": get_settings,
         "put_settings": put_settings,
         "get_activity": get_activity,

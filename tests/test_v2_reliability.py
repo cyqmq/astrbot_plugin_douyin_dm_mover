@@ -616,15 +616,23 @@ class TestActivityLog:
         log.record("received", True, "收到")
         log.record("forwarded", True, "已转发")
         log.record("failed", False, "发送失败")
-        log.record("recovered", True, "补回 3 条", count=3)
-        log.record("state", True, "在线")  # 状态事件不计数
+        log.record("recovered", True, "补回 3 条")
+        log.record("state", True, "在线")
+        # 记录事件本身不自动加计数：所有计数都由调用方按口径显式累加（消息级，不因多个目标重复计数）
+        assert log.counters() == {"received": 0, "forwarded": 0, "failed": 0, "recovered": 0}
+        log.add_counter("received", 2)
+        log.add_counter("forwarded", 1)
+        log.add_counter("failed", 1)
+        log.add_counter("recovered", 3)
         log.add_counter("duplicates", 2)
         assert log.counters() == {"received": 2, "forwarded": 1, "failed": 1, "recovered": 3}
         assert log.counter("duplicates") == 2
+        assert log.today("forwarded") == 1 and log.today("recovered") == 3
         s.close()
 
         s2 = Store(tmp_path / "state.db")
         assert ActivityLog(s2).counters() == {"received": 2, "forwarded": 1, "failed": 1, "recovered": 3}
+        assert ActivityLog(s2).today("failed") == 1
         assert ActivityLog(s2).count() == 6
         s2.close()
 
@@ -817,17 +825,19 @@ class TestPipelineReliability:
         assert len(pipeline.handle(msg)) == 1
         assert pipeline.handle(msg) == []  # 窗口内重复 → 跳过
         assert activity.counter("duplicates") == 1
-        assert activity.counter("received") == 1
+        # 收到 = 实时入站（重复推来的也算收到），跳过单独记
+        assert activity.counter("received") == 2
         assert len(queue.list()) == 1
         assert worker.run_once() is True
         assert len(sink.sent) == 1
         # 发完之后窗口内再来同一条：仍跳过
         assert pipeline.handle(msg) == []
         assert activity.counter("duplicates") == 2
+        assert activity.counter("received") == 3
         # 窗口过了再来：重新转发
         clock.advance(60)
         assert len(pipeline.handle(msg)) == 1
-        assert activity.counter("received") == 2
+        assert activity.counter("received") == 4
 
     def test_dedupe_disabled_when_window_zero(self, store, clock):
         pipeline, worker, _, _, activity, _, _ = self._build(store, clock, window=0)
@@ -889,10 +899,14 @@ class TestPipelineReliability:
         pipeline, _, _, queue, activity, _, _ = self._build(store, clock, routes=[])
         assert pipeline.handle(make_msg()) == []
         assert queue.counts()["pending"] == 0
-        ev = activity.list(kind="received")[0]
-        assert ev["summary"] == "收到 阿明 的 文本，没有规则命中，未转发"
-        assert ev["detail"]["routes"] == []
-        assert ev["detail"]["jobs"] == 0
+        ev = activity.list(kind="skipped")[0]
+        assert ev["kind_text"] == "已跳过"
+        assert "没有规则命中" in ev["summary"]
+        assert ev["detail"]["reason"] == "no_rule"
+        assert ev["detail"]["reason_text"] == "没有规则命中"
+        assert activity.list(kind="received") == []
+        assert activity.counter("received") == 1
+        assert activity.counter("skipped_no_rule") == 1
 
     def test_received_and_forwarded_events(self, store, clock):
         pipeline, worker, sink, _, activity, _, notifier = self._build(
@@ -919,7 +933,9 @@ class TestPipelineReliability:
         assert all(e["ok"] is True for e in forwarded)
         assert forwarded[0]["detail"]["target"] in (KEY_A, KEY_B)
         assert forwarded[0]["detail"]["attempts"] == 1
-        assert activity.counters() == {"received": 1, "forwarded": 2, "failed": 0, "recovered": 0}
+        # 已转发按消息统计：两个目标都成功 = 1 条已转发
+        assert activity.counters() == {"received": 1, "forwarded": 1, "failed": 0, "recovered": 0}
+        assert activity.counter("partial") == 0
         assert notifier.notes == []
 
     def test_group_message_summary_uses_names_not_ids(self, store, clock):
@@ -1115,7 +1131,10 @@ class TestReliabilityEndToEnd:
             source.stop()
 
         assert len(sink.sent) == 2
-        assert activity.counters() == {"received": 1, "forwarded": 2, "failed": 0, "recovered": 1}
+        # 收到 2（重复推来的也算实时入站）；已转发按消息统计 = 1；补回 1
+        assert activity.counters() == {"received": 2, "forwarded": 1, "failed": 0, "recovered": 1}
+        assert activity.counter("duplicates") == 1
+        assert len(activity.list(kind="skipped")) == 1
         assert activity.counter("duplicates") == 1
         assert len(activity.list(kind="recovered")) == 1
         assert len(activity.list(kind="state")) == 1

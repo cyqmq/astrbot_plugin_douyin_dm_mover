@@ -58,6 +58,12 @@ def _payload_from_json(raw: Any) -> list[RenderedMessage]:
 
 def _row_to_job(row: Mapping[str, Any]) -> DeliveryJob:
     keys = set(row.keys()) if hasattr(row, "keys") else set()
+
+    def opt(name: str, default: Any) -> Any:
+        if name in keys and row[name] is not None:
+            return row[name]
+        return default
+
     return DeliveryJob(
         id=str(row["id"]),
         message_id=str(row["message_id"]),
@@ -69,7 +75,10 @@ def _row_to_job(row: Mapping[str, Any]) -> DeliveryJob:
         next_at=float(row["next_at"]),
         last_error=str(row["last_error"]),
         created_at=float(row["created_at"]),
-        progress=int(row["progress"]) if "progress" in keys and row["progress"] is not None else 0,
+        progress=int(opt("progress", 0)),
+        ignored=bool(opt("ignored", 0)),
+        ignored_at=float(opt("ignored_at", 0.0)),
+        failure_kind=str(opt("failure_kind", "") or ""),
     )
 
 
@@ -202,14 +211,162 @@ class DeliveryQueue:
             )
         return self.get(job_id)
 
-    def mark_failed(self, job_id: str, error: str, *, now: float | None = None) -> DeliveryJob | None:
-        """最终失败（死信）：记为失败并保存原因（面向用户的中文说明），不再重发。"""
+    def mark_failed(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        now: float | None = None,
+        failure_kind: str = "",
+    ) -> DeliveryJob | None:
+        """最终失败（死信）：记为失败并保存原因（面向用户的中文说明），不再重发。
+
+        failure_kind：失败分类（retryable / uncertain / non_retryable），决定待处理事项里能不能「立即重试」。
+        """
         now = float(self._clock() if now is None else now)
         self._store.execute(
-            "UPDATE jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?",
-            (str(error or ""), now, job_id),
+            "UPDATE jobs SET status = 'failed', last_error = ?, updated_at = ?, failure_kind = ?, "
+            "next_at = 0 WHERE id = ?",
+            (str(error or ""), now, str(failure_kind or ""), job_id),
         )
         return self.get(job_id)
+
+    def requeue_failed(self, job_id: str, *, now: float | None = None) -> tuple[DeliveryJob | None, bool]:
+        """把一条最终失败的任务放回发送队列立刻重发（复用同一个任务、幂等键和已保存的本地内容）。
+
+        返回 (任务最新状态, 这次是否真的改了)。重复点「立即重试」不会产生重复任务：
+        已经在队列里的直接返回当前状态，changed=False。
+        """
+        now = float(self._clock() if now is None else now)
+        with self._store.transaction() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, False
+            if str(row["status"]) != "failed" or int(row["ignored"] or 0):
+                return _row_to_job(row), False
+            conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, next_at = ?, failure_kind = '', updated_at = ? "
+                "WHERE id = ?",
+                (now, now, job_id),
+            )
+        return self.get(job_id), True
+
+    def ignore_failed(self, job_id: str, *, now: float | None = None) -> tuple[DeliveryJob | None, bool]:
+        """把一条最终失败的任务标为已忽略（不再出现在待处理里；仍算失败）。
+
+        返回 (任务最新状态, 这次是否真的改了)；重复忽略直接返回当前状态（幂等）。
+        """
+        now = float(self._clock() if now is None else now)
+        with self._store.transaction() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, False
+            if str(row["status"]) != "failed":
+                return _row_to_job(row), False
+            if int(row["ignored"] or 0):
+                return _row_to_job(row), False
+            conn.execute(
+                "UPDATE jobs SET ignored = 1, ignored_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, job_id),
+            )
+        return self.get(job_id), True
+
+    def failed_jobs(self, *, include_ignored: bool = True, limit: int = 500) -> list[DeliveryJob]:
+        """最终失败的任务（按时间倒序，最近的在前面）。"""
+        sql = "SELECT * FROM jobs WHERE status = 'failed'"
+        if not include_ignored:
+            sql += " AND ignored = 0"
+        sql += " ORDER BY updated_at DESC, rowid DESC LIMIT ?"
+        return [_row_to_job(r) for r in self._store.query(sql, (int(limit),))]
+
+    def retrying_jobs(self, limit: int = 200) -> list[DeliveryJob]:
+        """正在重试的任务（失败过、还在队列里等下次发送：自动重试或手动重试；下次最早的在前面）。"""
+        rows = self._store.query(
+            "SELECT * FROM jobs WHERE status = 'pending' AND last_error != '' "
+            "ORDER BY next_at, created_at, rowid LIMIT ?",
+            (int(limit),),
+        )
+        return [_row_to_job(r) for r in rows]
+
+    def ignored_count(self, *, since: float | None = None, until: float | None = None) -> int:
+        """已忽略的失败任务数（可只数某个时间段内忽略的）。"""
+        sql = "SELECT COUNT(*) AS n FROM jobs WHERE status = 'failed' AND ignored = 1"
+        params: list[Any] = []
+        if since is not None:
+            sql += " AND ignored_at >= ?"
+            params.append(float(since))
+        if until is not None:
+            sql += " AND ignored_at < ?"
+            params.append(float(until))
+        rows = self._store.query(sql, tuple(params))
+        return int(rows[0]["n"]) if rows else 0
+
+    def retrying_count(self) -> int:
+        """正在重试的任务数（失败过、还在队列里等下次发送：自动重试或手动重试）。"""
+        rows = self._store.query(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status = 'pending' AND last_error != ''"
+        )
+        return int(rows[0]["n"]) if rows else 0
+
+    # ------------------------------------------------------------------
+    # 消息级结果（已转发 / 部分成功 / 发送失败 按消息统计）
+    # ------------------------------------------------------------------
+    def record_outcome(
+        self,
+        message_id: str,
+        target_key: str,
+        ok: bool,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, str] | None:
+        """记下「这条消息 × 这个目标」的最终结果；这条消息没有别的待发任务时返回 (之前结果, 现在结果)。
+
+        结果：forwarded（所有目标都成功）/ partial（有的成功有的失败）/ failed（全部失败）。
+        之前没有结果时第一个元素是空串；结果没变化返回 None（不重复计数）。
+        重试成功后（failed → forwarded）会返回变化，供计数做加减。
+        """
+        now = float(self._clock() if now is None else now)
+        with self._store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO message_outcomes (message_id, target_key, state, ts) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(message_id, target_key) DO UPDATE SET state = excluded.state, ts = excluded.ts",
+                (str(message_id), str(target_key), "ok" if ok else "failed", now),
+            )
+            active = conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE message_id = ? AND status IN ('pending', 'sending')",
+                (str(message_id),),
+            ).fetchone()
+            if active is not None and int(active["n"]) > 0:
+                return None
+            rows = conn.execute(
+                "SELECT state FROM message_outcomes WHERE message_id = ?", (str(message_id),)
+            ).fetchall()
+            ok_n = sum(1 for r in rows if str(r["state"]) == "ok")
+            fail_n = sum(1 for r in rows if str(r["state"]) != "ok")
+            if ok_n == 0 and fail_n == 0:
+                return None
+            outcome = "forwarded" if fail_n == 0 else ("partial" if ok_n > 0 else "failed")
+            prev_row = conn.execute(
+                "SELECT outcome FROM message_finalized WHERE message_id = ?", (str(message_id),)
+            ).fetchone()
+            prev = str(prev_row["outcome"]) if prev_row is not None else ""
+            if prev == outcome:
+                return None
+            conn.execute(
+                "INSERT INTO message_finalized (message_id, outcome, ts) VALUES (?, ?, ?) "
+                "ON CONFLICT(message_id) DO UPDATE SET outcome = excluded.outcome, ts = excluded.ts",
+                (str(message_id), outcome, now),
+            )
+        return prev, outcome
+
+    def prune_outcomes(self, now: float | None = None, *, keep_seconds: float = 30 * 86400) -> int:
+        """清理很久以前的消息结果记录（消息级统计只保留最近 30 天用于重试后修正）。"""
+        now = float(self._clock() if now is None else now)
+        cutoff = now - float(keep_seconds)
+        with self._store.transaction() as conn:
+            a = conn.execute("DELETE FROM message_outcomes WHERE ts < ?", (cutoff,)).rowcount
+            b = conn.execute("DELETE FROM message_finalized WHERE ts < ?", (cutoff,)).rowcount
+        return int(a or 0) + int(b or 0)
 
     def next_due(self, now: float | None = None) -> float | None:
         """下一条待发任务还要等多少秒（没有待发任务返回 None；已到期返回 0.0）。"""

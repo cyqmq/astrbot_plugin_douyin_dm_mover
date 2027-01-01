@@ -102,7 +102,7 @@ def queue(store):
 class TestStore:
     def test_kv_and_schema_version(self, tmp_path):
         s = Store(tmp_path / "state.db")
-        assert s.get_kv("schema_version") == "3"
+        assert s.get_kv("schema_version") == "4"
         assert s.get_kv("missing") is None
         assert s.get_kv("missing", "d") == "d"
         s.set_kv("k", "v")

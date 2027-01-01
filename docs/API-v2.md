@@ -2,10 +2,11 @@
 
 > 前端（界面）只调用这里的接口；所有路径前缀为插件名 `douyin_dm_mover/`。
 > 界面页面放在 `views/status/`，在 AstrBot 控制台的插件详情页里打开；页面里通过 `window.AstrBotPluginView.apiGet('status')` / `apiPost('rules', { rules })` 调用（endpoint 不带前缀），AstrBot 转发到 `/api/v1/plugins/extensions/douyin_dm_mover/<路径>`。
-> 页面桥只支持 GET 和 POST（POST 带 JSON 请求体），所以保存规则和设置用 POST；`PUT` 作为等价写法保留，效果一样。
+> 页面桥只支持 GET 和 POST（POST 带 JSON 请求体），所以保存规则、目标、模板和设置用 POST；`PUT` 作为等价写法保留，效果一样。
 > 统一返回 JSON：成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "detail": "中文说明" }`。
-> 所有面向用户的文字（`*_text`、`summary`、`detail`）都是普通中文，界面直接显示即可。
+> 所有面向用户的文字（`*_text`、`summary`、`detail`、`label`）都是普通中文，界面直接显示即可。
 > 接口内部出错时只返回 `{ "ok": false, "detail": "操作没有完成，请稍后再试" }`（不抛异常给 AstrBot），细节看 `logs` 接口。
+> 2.0 的规则 / 目标 / 模板 / 设置存在数据目录的 JSON 文件里（`rules.json`、`targets.json`、`templates.json`、`settings.json`），是唯一来源。
 
 ---
 
@@ -35,8 +36,25 @@
     "errors": 0,
     "reconnects": 1
   },
-  "queue": { "pending": 0, "failed": 1 },
-  "counters": { "received": 342, "forwarded": 300, "failed": 1, "recovered": 12 }
+  "queue": { "pending": 0, "failed": 1, "ignored": 0, "retrying": 0 },
+  "counters": { "received": 342, "forwarded": 300, "failed": 1, "recovered": 12 },
+  "metrics": { "...": "同 GET metrics 返回的 day / today / total / definitions" },
+  "channels": [
+    {
+      "adapter_id": "aiocqhttp",
+      "name": "NapCat",
+      "type": "aiocqhttp",
+      "available": true,
+      "official": false,
+      "last_success_at": 1767250300,
+      "last_error": "",
+      "last_error_at": 0,
+      "sent": 300,
+      "failed": 1
+    }
+  ],
+  "heartbeat": { "ts": 1767250300, "last_tick": 1767250300, "worker_running": true },
+  "pending_count": 1
 }
 ```
 
@@ -46,6 +64,12 @@
 |---|---|---|
 | `account.state` | `stopped` / `logging_in` / `online` / `reconnecting` / `needs_login` | 未启动 / 正在登录 / 在线 / 正在重连 / 需要重新登录 |
 | `receiver.state` | `stopped` / `connecting` / `receiving` / `reconnecting` / `needs_login` | 未开始接收 / 正在连接 / 接收正常 / 正在重连 / 登录已失效 |
+
+- `queue`：`pending` 待发送（含等待重试的）、`failed` 最终失败的任务数（含已忽略的）、`ignored` 已忽略的失败数、`retrying` 失败过还在队列里等发送的任务数。
+- `counters`：4 个旧口径的累计计数（收到 / 已转发 / 发送失败 / 补回），保留给旧调用方；界面用 `metrics`。
+- `channels`：每个 QQ 发送通道一条（`available` = 当前 AstrBot 里有这个平台；`official` = QQ 官方机器人；`last_success_at` / `last_error` / `last_error_at` 是最近一次成功 / 失败）。
+- `heartbeat`：投递线程最近一次醒来处理的时间（`last_tick`，没跑过为 0；`ts` 至少是当前时间），`worker_running` 投递线程是否在跑。
+- `pending_count`：待处理事项条数（同 `GET pending` 的 `count`）。
 
 ### 账号
 
@@ -67,9 +91,12 @@
 
 | 方法 | 路径 | 请求体 | 返回 |
 |---|---|---|---|
-| POST | `test/send` | `{ "target": "aiocqhttp:GroupMessage:123456" }` | `{ ok, detail }`（往该 QQ 群 / 私聊发一条「这是一条来自「抖音消息搬运」的测试消息，收到说明可以正常转发。」） |
+| POST | `test/send` | `{ "target": "aiocqhttp:GroupMessage:123456" }` 或 `{ "target_id": "tgt_xxx" }` | `{ ok, detail }` |
+| POST | `targets/test` | `{ "id": "tgt_xxx" }` | `{ ok, detail, target }`（同目标卡的「测试发送」，并记下测试时间与结果） |
 
+- 发一条「这是一条来自「抖音消息搬运」的测试消息，收到说明可以正常转发。」到该 QQ 群 / 私聊。
 - `target` 写法：`平台:GroupMessage:群号`（群聊）或 `平台:FriendMessage:QQ号`（私聊）；只填纯数字群号时用第一个可用平台。平台 id 看 `platforms` 接口。
+- `target_id`：直接指定一个目标资源（`targets` 接口里的 `id`）。
 - 格式不对返回 `{ ok: false, detail: "目标格式不对：请填 QQ 群号，或写成「平台:群:群号」…" }`；发送失败返回 `{ ok: false, detail: "发送失败：原因" }`。
 
 ---
@@ -92,48 +119,326 @@
         "types": ["video_card"]
       },
       "targets": [
-        {
-          "adapter_id": "aiocqhttp",
-          "kind": "group",
-          "target_id": "987654321"
-        }
+        { "target_id": "tgt_893a2ba217", "template_id": "tpl_5b36c8d490" },
+        { "target_id": "tgt_d80d7ff70f", "template_id": "" }
       ]
     }
   ]
 }
 ```
 
+- `targets` 每一项是「目标资源引用」：`target_id` 是 `targets` 接口里的目标 `id`；`template_id` 是这条规则给这个目标用的模板（空 = 用目标自己的默认模板，再没有就用内置默认模板）。同一个目标在不同规则里可以用不同模板。
 - `match.sources`：空 = 所有来源；`kind` 为 `private`（好友 uid）或 `group`（抖音群 id）。
 - `match.types`：空 = 所有类型；取值 `text` / `image` / `video_card` / `emoji` / `voice` / `other`。
 - `fallback: true` 为兜底规则：仅当没有其他规则命中时使用。
 - 数组顺序即优先级。
+- 目标资源被停用（`enabled: false`）后，引用它的规则不会把它解析成发送目标（这条规则可能就没有可发的目标了，消息记为「没有规则命中」跳过）。
 
-### `PUT rules`（或 `POST rules`，界面桥用 POST）
+### `POST rules`（或 `PUT rules`）
 
-请求体 `{ "rules": [ ... ] }`，整体替换。后端校验（id 唯一、目标合法、来源/类型取值合法）；返回 `{ ok, detail, issues: [] }`。校验不通过时 `ok` 为 `false`、`issues` 是中文问题列表，原规则不变。
+请求体 `{ "rules": [ ... ], "mode": "enable" }`，整体替换。
 
----
-
-## 3. 消息排版
-
-**2.0 暂不提供自定义模板**（积木那套已整体移除；文字、标题、描述、图片、视频、按钮、链接、分割线、间距等排版元素以后重新设计）。
-
-现在使用内置固定格式，发出去的内容就是下面这样（私聊示例）：
-
-```
-[抖音] 阿明 · 14:32
-标题（视频卡 / 图集才有）
-正文 / 描述
-https://www.douyin.com/video/123     ← 有链接才出现
-```
-
-群聊第一行是 `[抖音群] 群名 · 发送者昵称 · 14:32`；名字取不到时显示「未知用户」，不会显示账号编号。图片 / 表情 / 视频单独作为 QQ 图片或视频发送；语音以「语音：地址」文字发送。
-
-因此**没有** `templates`、`templates/preview` 接口，规则里的目标也没有 `templates` 字段。
+- `mode`：`"enable"`（默认）= 启用规则，做完整校验（包括：引用的模板必须通过硬校验，并按目标所在平台校验，QQ 官方机器人媒体数锁 1）；`"draft"` = 存草稿，模板问题先不拦，只检查引用是否存在。
+- 校验不通过返回 `{ ok: false, detail: "规则没有保存，请检查下面的问题", issues: ["中文问题…"] }`，原规则不变。
+- 校验内容：id 唯一、来源/类型取值合法、目标资源存在且不是草稿、没有停用、模板存在且（启用时）通过硬校验。
+- 兼容旧写法：目标直接写 `{ "adapter_id", "kind", "target_id" }`（内嵌目标）时，后端按「平台 + 类型 + 编号」自动生成（或复用已有的）目标资源，规则保存成目标资源引用。
 
 ---
 
-## 4. 设置
+## 3. 目标资源（QQ 目标）
+
+QQ 目标独立成资源，可以被多条规则引用、单独测试、单独设默认模板。
+
+| 方法 | 路径 | 请求体 | 说明 |
+|---|---|---|---|
+| GET | `targets` | — | `{ ok, targets: [...], default_adapter, platforms }` |
+| POST | `targets`（或 `PUT`） | 目标字段（或 `{ "target": {...} }`） | 新建或修改一个目标，返回 `{ ok, detail, target, issues }` |
+| POST | `targets/delete` | `{ "id": "tgt_xxx" }` | 删除；被规则引用时拒绝并说明是哪几条规则 |
+| POST | `targets/test` | `{ "id": "tgt_xxx" }` | 按目标走一遍测试发送，记下 `last_test_at` / `last_test_ok` |
+
+目标对象字段：
+
+```json
+{
+  "id": "tgt_893a2ba217",
+  "adapter": "aiocqhttp",
+  "kind": "group",
+  "value": "123456",
+  "display_name": "福利群",
+  "remark": "主群",
+  "enabled": true,
+  "draft": false,
+  "default_template_id": "",
+  "last_test_at": 1767250300,
+  "last_test_ok": true,
+  "adapter_name": "NapCat",
+  "adapter_type": "aiocqhttp",
+  "adapter_mismatch": false,
+  "in_use": 2,
+  "label": "福利群"
+}
+```
+
+- `adapter`：AstrBot 平台实例 id；`kind`：`group`（群聊）/ `private`（私聊）；`value`：群号 / QQ 号。
+- `draft: true`（或 `value` 为空）= 草稿目标：还没填完，弱化显示（`label` 为「未命名目标」或所填名字），**不能被正式规则引用**（规则保存时拒绝），但可以先存着。
+- `default_template_id`：这个目标的默认模板（空 = 内置默认模板）；保存时会检查模板存在。
+- 同一个「平台 + 类型 + 编号」只能有一个正式目标（草稿不算）；重复时返回已有目标的名称。
+- 只读字段：`adapter_name`、`adapter_type`、`adapter_mismatch`（目标的平台不在当前可用平台里 → `true`，界面显示 warning badge）、`in_use`（几条规则在引用）、`label`（界面显示用的名字）。
+- 校验：`value` 必须是数字；`adapter` 必须是当前可用平台；QQ 官方机器人只能发群聊（`kind` 只能是 `group`）。
+
+---
+
+## 4. 消息模板
+
+### `GET templates`
+
+```json
+{
+  "ok": true,
+  "templates": [
+    { "id": "tpl_default", "name": "默认模板", "blocks": [...], "builtin": true, "preset": "", "created_at": 0, "updated_at": 0 },
+    { "id": "tpl_5b36c8d490", "name": "我的视频卡", "blocks": [...], "builtin": false, "preset": "video_card", "created_at": 0, "updated_at": 0 }
+  ],
+  "presets": [
+    { "id": "group_card", "name": "群消息卡", "description": "…", "blocks": [...] },
+    { "id": "video_card", "name": "视频分享卡", "description": "…", "blocks": [...] },
+    { "id": "text_alert", "name": "纯文本提醒", "description": "…", "blocks": [...] }
+  ],
+  "placeholders": [
+    { "name": "source", "label": "来源平台（抖音）" },
+    { "name": "time", "label": "消息时间（时:分）" },
+    { "name": "nickname", "label": "发送者昵称" },
+    { "name": "group", "label": "群名（私聊为空）" },
+    { "name": "title", "label": "标题（视频卡 / 图集才有）" },
+    { "name": "desc", "label": "正文 / 描述" },
+    { "name": "body", "label": "正文原文" },
+    { "name": "link", "label": "链接" },
+    { "name": "image", "label": "图片地址" },
+    { "name": "video", "label": "视频地址" },
+    { "name": "voice", "label": "语音地址" }
+  ],
+  "limits": { "max_media": 9, "official_max_media": 1, "max_buttons_per_row": 5, "max_length": 1000 }
+}
+```
+
+- `tpl_default` 是内置默认模板（`builtin: true`，不能改、不能删，可以复制后改），内容等价于 2.0 之前的固定格式。
+- 模板结构：流式纵向容器（`blocks` 数组，按顺序从上到下）+ `row` 行容器 + 语义积木。
+
+积木类型（`type`）：
+
+| 分类 | 类型 | 字段 | 说明 |
+|---|---|---|---|
+| 容器 | `column` | `children` | 纵向容器（一般顶层直接用 `blocks`） |
+| 容器 | `row` | `children` | 行容器：横向排列文字类积木或按钮；不能放容器、媒体、装饰 |
+| 文字 | `text` | `text` | 自定义文字（可含占位符） |
+| 文字 | `title` / `desc` / `link` | `text`（缺省 `${title}` / `${desc}` / `${link}`） | 标题 / 描述 / 链接 |
+| 文字 | `source` / `time` / `nickname` / `group` | — | 来源平台 / 时间 / 昵称 / 群名 |
+| 文字 | `info` | — | 信息行：`[抖音] 昵称 · 时:分`（群聊为 `[抖音群] 群名 · 昵称 · 时:分`） |
+| 媒体 | `image` / `video` / `voice` | `source`（`media` = 用消息里的；`url` = 固定地址）、`url` | 图片 / 视频 / 语音 |
+| 交互 | `button` | `label`、`url`（可含占位符）、`style`（`primary` / `default` / `success` / `danger`） | 按钮，只能放在纵向流程最后面 |
+| 装饰 | `divider` / `gap` | `size`（间距，1–64） | 分割线 / 间距 |
+
+每个积木都有唯一的 `id`（迁移 / 校验 / 界面定位用）。
+
+占位符统一写成 `${...}`：`source`、`time`、`nickname`、`group`、`title`、`desc`、`body`、`link`、`image`、`video`、`voice`。取到空值（例如私聊没有标题、普通消息没有链接）时不产生空行。
+
+### 校验：硬错误与软警告
+
+校验器返回问题列表，每条都带积木定位：
+
+```json
+{ "path": "blocks[1]", "block_id": "b_btn", "severity": "error", "code": "buttons_per_row", "message": "一行最多放 5 个按钮（这一行有 6 个）", "expected": 5 }
+```
+
+- `path`：积木在模板里的位置（`blocks[1]`、`blocks[2].children[0]`）；`block_id`：积木 id；`severity`：`error`（硬错误）/ `warning`（软警告）；`code`：程序判断用的码；`message`：中文说明；`expected`：期望值（数字或说明文字，可能为空串）。
+
+硬错误（阻止保存 / 启用 / 发送）：
+
+| `code` | 含义 |
+|---|---|
+| `missing_name` / `missing_block_id` / `duplicate_block_id` | 模板没名字 / 积木缺 id / 积木 id 重复 |
+| `invalid_block` / `invalid_field` / `missing_field` / `invalid_child` | 未知积木类型 / 字段取值不对 / 缺必填字段 / 行容器里放了不允许的积木 |
+| `unknown_placeholder` | 未知占位符（`message` 里带可用占位符清单，`expected` 是可用列表） |
+| `buttons_per_row` | 一行超过 5 个按钮 |
+| `button_row_mixed` | 按钮和其他积木混在同一行 |
+| `video_count` / `video_position` | 视频超过 1 个 / 视频不在首位或末位 |
+| `button_position` | 按钮不在最后（按钮后面还有其他积木） |
+| `media_limit` | 图片 + 视频数量超过当前平台上限（QQ 官方机器人固定锁 1，NapCat 等为设置里的每批上限，默认 9） |
+
+软警告（可以存草稿、可以继续用，界面显示徽标）：
+
+| `code` | 含义 |
+|---|---|
+| `empty_template` | 模板里没有积木 |
+| `empty_container` | 容器是空的 |
+| `no_content` | 只有装饰（分割线 / 间距），没有能发出去的内容 |
+| `text_too_long` | 单条文本超过长度上限（`expected` 形如 `≤ 1000 字`），建议按换行拆分 |
+
+平台联动：校验 / 预览时可以带 `platform_type`（如 `qq_official`），QQ 官方机器人媒体数强制锁 1 并禁用输入；`max_media` 默认取设置里的「每批最多媒体数」。
+
+### `POST templates`（或 `PUT templates`）
+
+请求体：模板对象（或 `{ "template": {...} }`）。
+
+- 新建：不带 `id`，或 `{ "preset": "video_card", "name": "我的视频卡" }`（从预设复制一份，积木 id 重新生成）。
+- 修改：带 `id`。
+- 内置默认模板不能修改（`detail` 会说明）。
+- 硬错误不保存：返回 `{ ok: false, detail: "模板没有保存，请先修正标红的问题", issues: [...], warnings: [...] }`。
+- 软警告允许保存：返回 `{ ok: true, detail: "模板已保存（有提示项，可以继续使用）", template, issues: [], warnings: [...] }`。
+
+### `POST templates/delete`
+
+请求体 `{ "id": "tpl_xxx" }`。内置默认模板不能删；被规则或目标默认模板引用时拒绝并说明。
+
+### `POST templates/preview`
+
+请求体：模板对象 / `{ "template_id": "tpl_xxx" }` / `{ "preset": "text_alert" }`，可带 `sample`（示例消息覆盖项：`source_kind`、`group`、`nickname`、`title`、`desc`、`link`、`time` 等）和 `platform_type`。不需要先保存。
+
+```json
+{
+  "ok": true,
+  "issues": [...],
+  "errors": [...],
+  "warnings": [...],
+  "rendered": { "text": "…", "lines": ["…"], "media": [{ "type": "image", "url": "…", "cover": "" }], "empty": false },
+  "max_length": 1000,
+  "max_media": 9,
+  "fallback": false
+}
+```
+
+- 预览和实际发送走同一套渲染（`core/templates.py` 的 `render_template`）。
+- 有硬错误时 `fallback: true`，`rendered` 用内置默认模板渲染，方便看「回退后会是什么样」。
+
+---
+
+## 5. 待处理事项
+
+需要用户处理的事情集中在这里：发送失败（正在自动重试 / 已放弃）、抖音登录失效、媒体下载失败、语音转码失败。
+
+### `GET pending`
+
+```json
+{
+  "ok": true,
+  "count": 2,
+  "items": [
+    {
+      "id": "job:job_abc",
+      "job_id": "job_abc",
+      "type": "send_failed",
+      "type_text": "发送失败",
+      "status": "failed",
+      "status_text": "已放弃",
+      "summary": "发送到 福利群 失败：NapCat 没连上",
+      "message_id": "c1:m1",
+      "route_id": "r1",
+      "target": "aiocqhttp:group:123",
+      "target_text": "福利群",
+      "error": "NapCat 没连上",
+      "attempts": 3,
+      "failure_kind": "retryable",
+      "retryable": true,
+      "ignorable": true,
+      "next_retry_at": 0,
+      "created_at": 1767250000,
+      "updated_at": 1767250000,
+      "actions": ["retry", "ignore"],
+      "detail": { "job_id": "job_abc", "message_id": "c1:m1", "route_id": "r1", "target": "aiocqhttp:group:123", "error": "NapCat 没连上", "attempts": 3, "failure_kind": "retryable" }
+    },
+    {
+      "id": "login",
+      "type": "login_expired",
+      "type_text": "抖音登录失效",
+      "status": "open",
+      "status_text": "需要重新扫码",
+      "summary": "抖音登录已失效，需要重新扫码登录",
+      "detail": { "last_error": "登录已失效，请重新扫码登录" },
+      "retryable": false,
+      "ignorable": false,
+      "next_retry_at": 0,
+      "actions": ["relogin"],
+      "created_at": 1767250000,
+      "updated_at": 1767250000
+    }
+  ]
+}
+```
+
+| `type` | `type_text` | `id` 约定 | `actions` |
+|---|---|---|---|
+| `send_failed` | 发送失败 | `job:<job_id>` | 已放弃且可重试：`["retry", "ignore"]`；不可重试：`["ignore"]`；正在重试中：`[]` |
+| `login_expired` | 抖音登录失效 | `login` | `["relogin"]`（没有重试 / 忽略） |
+| `media_download_failed` | 媒体下载失败 | `issue:<id>` | `["ignore"]` |
+| `voice_transcode_failed` | 语音转码失败 | `issue:<id>` | `["ignore"]` |
+
+- `status`：发送失败为 `failed`（已放弃）/ `retrying`（正在自动重试或刚手动重试，`status_text` 为「正在自动重试」）；其它为 `open`（待处理）。
+- `failure_kind`：`retryable`（可重试）/ `uncertain`（不确定是否已送达，可手动再试）/ `non_retryable`（再试也没用：平台不存在、消息为空、目标不存在等）。
+- `retryable: true` 只对 `retryable` / `uncertain` 且当前不在重试中、未忽略的发送失败开放。
+- `next_retry_at`：正在自动重试时的下次尝试时间，否则 0。
+- 已忽略的不再出现在 `items` 里。
+
+### `POST pending/retry`
+
+请求体 `{ "id": "job:job_abc" }`。
+
+- 立即重试：把同一条失败任务放回发送队列立刻发，**复用同一个任务、同一个幂等键和已保存的本地内容**，不重新下载、不生成新的幂等参数；只对 `retryable` / `uncertain` 开放。
+- 返回 `{ ok, detail, item, changed }`：`item` 是这条事项的最新状态；重复点不会产生重复任务（`changed: false`，`detail` 说明「已经在发送队列里了」）。
+- 不可重试的返回 `{ ok: false, detail: "这种失败重试也没用，请检查原因后忽略", item, changed: false }`；已忽略 / 已不在队列的返回 `ok: true, changed: false` 并说明。
+- 手动重试会清掉这个目标的发送冷却，马上重发。
+
+### `POST pending/ignore`
+
+请求体 `{ "id": "job:job_abc" }`（或 `issue:<id>`）。
+
+- 忽略 = 标为已处理，不再出现在待处理里；活动记录保留，并写一条 `ignored` 事件。
+- 忽略后的发送失败仍计入「发送失败」统计，单列「已忽略」，不计入待处理数。
+- 幂等：重复忽略返回 `{ ok: true, detail: "这条已经忽略过了", item, changed: false }`，不会重复写事件。
+- 登录失效不能忽略（`ok: false`）。
+
+### `POST pending/retry_all`
+
+请求体 `{}`。只把可重试 / 不确定的发送失败批量放回队列，不可重试的跳过。返回 `{ ok, retried, skipped, detail }`。
+
+---
+
+## 6. 指标
+
+### `GET metrics`
+
+```json
+{
+  "ok": true,
+  "day": "2027-01-02",
+  "today": { "received": 3, "forwarded": 1, "partial": 0, "failed": 1, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
+  "total": { "...": "同 today，累计" },
+  "definitions": { "received": "实时收到的消息（不含断线补回）", "...": "每个指标的中文口径" }
+}
+```
+
+口径：
+
+| 字段 | 口径 |
+|---|---|
+| `received` | 实时收到的消息（含重复推来的、没命中规则的；不含断线补回） |
+| `forwarded` | 消息级：所有目标都发送成功的消息 |
+| `partial` | 消息级：部分目标成功、部分失败的消息（单独计，不算 `forwarded`） |
+| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内） |
+| `ignored` | 已忽略的发送失败（仍算失败，不再提醒；今日按忽略时间算） |
+| `recovered` | 断线后补回的消息，只记录不转发（补回单列） |
+| `skipped` | 未转发并跳过的消息 = `skipped_duplicate` + `skipped_no_rule` + `skipped_empty` |
+| `skipped_duplicate` | 重复消息（去重窗口内），已跳过 |
+| `skipped_no_rule` | 没有规则命中，已跳过 |
+| `skipped_empty` | 没有可发送的内容，已跳过 |
+| `retrying` | 当前正在重试的发送任务数（今日 = 当前值） |
+
+- 时间戳存 UTC；`today` 按服务器本地日期派生（本地 0 点重置），`total` 累计不重置。
+- 重试成功后消息级结果会修正（例如 `failed` → `forwarded`），计数随之加减；`ignored` 是单列，不影响 `failed`。
+- 旧口径：`queue.record_outcome` 记录每条「消息 × 目标」的结果，一条消息的所有目标都有最终结果后结算一次（`forwarded` / `partial` / `failed`），结果变化时返回（之前，现在）供计数做加减。
+
+---
+
+## 7. 设置
 
 ### `GET settings`
 
@@ -141,19 +446,17 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 `rate_limit_per_target_per_min`、`rate_limit_global_per_min`、`dedupe_window_seconds`、`retry_max_attempts`、`retry_backoff_seconds`、`recovery_enabled`、`recovery_conversations`、`recovery_messages`、`max_message_length`、`max_media_per_batch`、`log_level`、`alert_target`。
 
-### `PUT settings`（或 `POST settings`，界面桥用 POST）
+### `POST settings`（或 `PUT settings`）
 
-请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`，校验不通过时返回 `{ ok: false, detail, issues: ["中文问题…"] }`。
-
-设置存在数据目录的 `settings.json`（2.0 的唯一来源）；AstrBot 插件配置页里的旧配置只作为旧数据转换的输入，改了不会影响 2.0。
+请求体 `{ "settings": { ... } }`，只传要改的键；保存后热应用（不重载插件）。返回 `{ ok, detail }`，校验不通过时返回 `{ ok: false, detail, issues: ["中文问题…"] }`。当前有 QQ 官方机器人平台时，`max_media_per_batch > 1` 会在 `detail` 里提示「QQ 官方机器人每条消息仍最多 1 个媒体，不受这项影响」。
 
 ---
 
-## 5. 活动与日志
+## 8. 活动与日志
 
 ### `GET activity`
 
-查询参数：`kind`（`received|forwarded|failed|recovered|state`）、`ok`（`true|false`）、`q`（关键词）、`limit`（默认 100，最多 500）。
+查询参数：`kind`（`received|forwarded|failed|recovered|state|skipped|ignored`）、`ok`（`true|false`）、`q`（关键词）、`limit`（默认 100，最多 500）。
 
 ```json
 {
@@ -190,24 +493,27 @@ https://www.douyin.com/video/123     ← 有链接才出现
 }
 ```
 
-活动事件 `detail` 字段（界面按需展示，没有的不显示）：
+活动事件（`kind` / `kind_text`）与 `detail` 字段（界面按需展示，没有的不显示）：
 
-| `kind` | `summary` 示例 | `detail` 字段 |
-|---|---|---|
-| `received` | `收到 阿明 的 文本，已加入发送队列（1 个目标）`（没命中规则时为 `……，没有规则命中，未转发`） | `message_id`、`kind`、`source{kind,chat_id,chat_name,sender_name}`、`routes`（规则 id 列表）、`targets`（目标键列表）、`jobs`（新入队任务数） |
-| `forwarded` | `消息已发到 NapCat · 群聊 · 987654321` | `message_id`、`route_id`、`target`、`attempts` |
-| `failed` | `发送失败（NapCat · 群聊 · 987654321）：原因` | 同上 + `error`（失败原因，中文） |
-| `recovered` | 同 `RecoveryReport.summary()` | 同 `recovery/run` 返回的 `report` |
-| `state` | `抖音账号「搬运小号」：在线` / `……：需要重新登录（原因）` / `发送到 NapCat · 群聊 · 123 已恢复正常（之前连续失败 1 次）` | 账号状态：`state`、`state_text`、`nickname`、`last_error`；发送恢复：`target`、`failures` |
+| `kind` | `kind_text` | `summary` 示例 | `detail` 字段 |
+|---|---|---|---|
+| `received` | 收到消息 | `收到 阿明 的 文本，已加入发送队列（1 个目标）` | `message_id`、`kind`、`source{kind,chat_id,chat_name,sender_name}`、`routes`（规则 id 列表）、`targets`（目标键列表）、`jobs`（新入队任务数） |
+| `forwarded` | 已转发 | `消息已发到 NapCat · 群聊 · 987654321` | `message_id`、`route_id`、`target`、`attempts` |
+| `failed` | 发送失败 | `发送失败（NapCat · 群聊 · 987654321）：原因` | 同上 + `error`（失败原因，中文）、`failure_kind` |
+| `skipped` | 已跳过 | `收到 阿明 的 文本，没有规则命中，已跳过` / `……，重复消息，已跳过` / `……，没有可发送的内容，已跳过` | `message_id`、`kind`、`source{…}`、`reason`（`no_rule` / `duplicate` / `empty`）、`reason_text` |
+| `ignored` | 已忽略 | `已忽略发送失败（福利群）：原因` / `已忽略媒体下载失败：…` | `job_id`、`message_id`、`route_id`、`target`、`error`（发送失败）；或 `issue_id`、`type`、`summary`（其它问题） |
+| `recovered` | 断线补回 | 同 `RecoveryReport.summary()` | 同 `recovery/run` 返回的 `report` |
+| `state` | 状态变化 | `抖音账号「搬运小号」：在线` / `……：需要重新登录（原因）` / `发送到 NapCat · 群聊 · 123 已恢复正常（之前连续失败 1 次）` / `已把发送失败重新加入队列（福利群）` | 账号状态：`state`、`state_text`、`nickname`、`last_error`；发送恢复：`target`、`failures`；手动重试：`job_id`、`message_id`、`target` |
 
 - 同一个 `message_id × 目标` 只在最终有结果时记一次（发送成功或进死信），中间重试不记活动、不告警。
 - 状态重复上报（相同状态与错误）不会重复记活动；每次「在线 → 需要重新登录」告警一次。
-- 去重跳过的重复消息只累加计数（状态接口里的 `receiver.duplicates`），不记活动。
+- 去重跳过的重复消息记一条 `skipped` 活动，同时累加计数。
+- 断线补回的消息不转发，只记一条 `recovered` 活动（带原因与补回明细）并计入 `recovered` 指标；界面标注「仅记录，不转发」。
 
 告警规则（避免刷屏）：
 
 - 同一类问题（同一个目标的发送失败、抖音登录失效）5 分钟内只提醒一次，活动记录照记；冷却时间保存在数据文件里，重启不会重新提醒一遍。恢复（重新上线 / 发送成功）后冷却清零，下次再出问题马上提醒。
-- 某个目标连续发送失败时会先暂停这个目标（30 秒起，每次翻倍，最长 5 分钟），期间其它目标照常发送；恢复后记一条 `state` 活动并提醒一次「发送已恢复正常」。
+- 某个目标连续发送失败时会先暂停这个目标（30 秒起，每次翻倍，最长 5 分钟），期间其它目标照常发送；恢复后记一条 `state` 活动并提醒一次「发送已恢复正常」。手动重试会清掉冷却。
 - 告警只有真的发出去（配置了告警会话且发送成功）才开始冷却；没发出去的下一条失败会再试。
 
 ### `GET logs`
@@ -226,7 +532,7 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 ---
 
-## 6. 数据源（只读）
+## 9. 数据源（只读）
 
 | 方法 | 路径 | 返回 |
 |---|---|---|
@@ -236,33 +542,50 @@ https://www.douyin.com/video/123     ← 有链接才出现
 
 ---
 
-## 7. 旧数据转换
+## 10. 旧数据转换
 
 ### `POST migrate/legacy`
 
-手动重新执行旧数据转换（只补空文件，不覆盖已有 2.0 数据）。
+手动重新执行旧数据转换（只补空文件，不覆盖已有 2.0 数据；幂等，重复执行不会产生重复目标 / 模板）。
 
 ```json
 {
   "ok": true,
   "report": {
     "migrated": true,
-    "routes": 3,
-    "targets": 4,
-    "warnings": ["规则「xx」没有有效目标，已跳过"],
-    "dropped": [
-      "keyword_filters：关键词过滤（2.0 不支持）",
-      "templates：旧模板「图文卡」、2 张模板卡未转换（2.0 暂不提供自定义模板，后续版本再处理）"
-    ]
+    "reason": "已转换旧数据",
+    "routes": 6,
+    "targets": 8,
+    "templates": 1,
+    "fallback_routes": 1,
+    "settings": 12,
+    "warnings": ["规则「没有目标」没有目标，已跳过"],
+    "dropped": ["keyword_filters：关键词过滤（2.0 不支持关键词过滤）"],
+    "discarded": [
+      { "template": "图文卡", "template_id": "tpl_5b36c8d490", "block_id": "", "type": "layout", "reason": "固定坐标 / 固定行高不迁移（已按原顺序改为流式排列）" },
+      { "template": "图文卡", "template_id": "tpl_5b36c8d490", "block_id": "e", "type": "kind:unknown_kind", "reason": "无法识别的积木类型" }
+    ],
+    "merged_targets": ["规则「乙」重复写了目标「aiocqhttp:group:1」，已合并到已有目标"],
+    "fallback_templates": ["空模板"],
+    "presets": ["group_card", "video_card", "text_alert"],
+    "ignored_keys": ["douyin_cookies", "device_id"],
+    "files": ["targets.json", "templates.json", "rules.json", "settings.json"],
+    "backup": "migration_backup_20270102-103000.json",
+    "fingerprint": "…"
   }
 }
 ```
 
-旧模板、模板卡 2.0 暂不转换，只在 `dropped` 里列出来；转换层只写出 `rules.json` 和 `settings.json`。
+转换规则：
+
+- **目标资源**：旧规则里内嵌的目标按「平台 + 类型 + 编号」去重，自动生成目标资源（id 确定：`tgt_` + 哈希），规则改成引用目标资源；重复的目标合并并记在 `merged_targets`。
+- **模板**：旧模板（有积木的）尽力转成新的流式模型（扁平积木按原顺序排成纵向流程，同一行的文字 / 按钮合并成 `row` 行容器，旧占位符 `{source}` → `${source}`、`{peer_name}` → `${nickname}` 等）；无法映射的积木丢弃并写入 `discarded`（带模板名、积木 id、类型、原因）；固定坐标 / 固定行高不迁移（记 `discarded` 的 `layout` 项）；转换后校验不过（例如视频不在首尾）的旧模板回退默认模板并记在 `fallback_templates` 与 `warnings`。`auto` 模板（旧版自动生成的）不迁移。迁移幂等。
+- **模板卡**：旧规则的 `tgt_cards` / `template_card` 映射为「规则目标 → 模板引用」（`template_id`）；停用 / 缺失 / 不存在的卡回退默认模板并在 `warnings` 里说明。
+- 报告字段：`migrated` 本次是否真的写入、`reason` 原因、`routes` / `targets` / `templates` / `settings` 数量、`fallback_routes` 回退默认模板的规则数、`discarded` 丢弃的旧模板积木、`merged_targets` 合并的重复目标、`fallback_templates` 回退默认模板的旧模板、`presets` 可用预设、`ignored_keys` 没迁移的工程配置键名、`files` 本次写出的文件、`backup` 旧数据快照、`fingerprint` 旧数据指纹。
 
 ---
 
-## 8. 预览用假数据
+## 11. 预览用假数据
 
 界面源码在 `ui/`（Vue + Vite），打包产物输出到 `views/status/`。不启动 AstrBot 也能预览：
 
@@ -281,7 +604,7 @@ python ui/mock/server.py --port 8766 --empty
 
 ---
 
-## 9. 聊天命令（与界面并列的应急入口）
+## 12. 聊天命令（与界面并列的应急入口）
 
 在 QQ 等聊天窗口里直接发（命令前缀按 AstrBot 设置，默认 `/`）：
 

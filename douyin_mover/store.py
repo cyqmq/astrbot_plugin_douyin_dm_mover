@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv (
@@ -34,7 +34,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_error TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    progress INTEGER NOT NULL DEFAULT 0
+    progress INTEGER NOT NULL DEFAULT 0,
+    ignored INTEGER NOT NULL DEFAULT 0,
+    ignored_at REAL NOT NULL DEFAULT 0,
+    failure_kind TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_next ON jobs(status, next_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_message_target ON jobs(message_id, target_key);
@@ -52,6 +55,33 @@ CREATE TABLE IF NOT EXISTS activity (
     detail_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity(ts);
+CREATE TABLE IF NOT EXISTS metrics_daily (
+    day TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (day, name)
+);
+CREATE TABLE IF NOT EXISTS pending_issues (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS message_outcomes (
+    message_id TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (message_id, target_key)
+);
+CREATE TABLE IF NOT EXISTS message_finalized (
+    message_id TEXT PRIMARY KEY,
+    outcome TEXT NOT NULL,
+    ts REAL NOT NULL
+);
 """
 
 
@@ -91,8 +121,14 @@ class Store:
     def _add_missing_columns(self) -> None:
         """给旧版本数据文件补上后来新增的列（只加不改，已有数据不动）。"""
         columns = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "progress" not in columns:
-            self._conn.execute("ALTER TABLE jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
+        for name, ddl in (
+            ("progress", "ALTER TABLE jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0"),
+            ("ignored", "ALTER TABLE jobs ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0"),
+            ("ignored_at", "ALTER TABLE jobs ADD COLUMN ignored_at REAL NOT NULL DEFAULT 0"),
+            ("failure_kind", "ALTER TABLE jobs ADD COLUMN failure_kind TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in columns:
+                self._conn.execute(ddl)
 
     def close(self) -> None:
         with self._lock:

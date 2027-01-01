@@ -15,11 +15,19 @@ class SendError(Exception):
     投递层直接记为失败并告警，不浪费重试次数。
     """
 
-    def __init__(self, message: str = "", retryable: bool = True, progress: int | None = None):
+    def __init__(
+        self,
+        message: str = "",
+        retryable: bool = True,
+        progress: int | None = None,
+        uncertain: bool = False,
+    ):
         super().__init__(message)
         self.retryable = retryable
         # 一条消息拆成多条 QQ 消息发时：失败前已经成功发出几条（None = 不知道 / 没发出去）
         self.progress = progress
+        # 不确定是否已经送达（例如请求超时）：可以手动重试，重试时复用同一个幂等键
+        self.uncertain = bool(uncertain)
 
 
 @dataclass(frozen=True)

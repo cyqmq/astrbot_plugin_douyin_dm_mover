@@ -19,13 +19,34 @@ MESSAGE_KIND_TEXT = {
 }
 SOURCE_KINDS = ("private", "group")
 TARGET_KINDS = ("group", "private")
-ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state")
+ACTIVITY_KINDS = ("received", "forwarded", "failed", "recovered", "state", "skipped", "ignored")
 ACTIVITY_KIND_TEXT = {
     "received": "收到消息",
     "forwarded": "已转发",
     "failed": "发送失败",
     "recovered": "断线补回",
     "state": "状态变化",
+    "skipped": "已跳过",
+    "ignored": "已忽略",
+}
+SKIP_REASON_TEXT = {
+    "no_rule": "没有规则命中",
+    "duplicate": "重复消息",
+    "empty": "没有可发送的内容",
+    "gap": "断线补回（只记录不转发）",
+}
+# 失败分类：决定待处理事项里能不能「立即重试」
+FAILURE_RETRYABLE = "retryable"  # 可重试（重试用完仍失败，可手动再试）
+FAILURE_UNCERTAIN = "uncertain"  # 不确定是否已送达（可手动再试）
+FAILURE_NON_RETRYABLE = "non_retryable"  # 再试也没用（平台不存在、内容为空等）
+FAILURE_KINDS = (FAILURE_RETRYABLE, FAILURE_UNCERTAIN, FAILURE_NON_RETRYABLE)
+RETRYABLE_FAILURES = (FAILURE_RETRYABLE, FAILURE_UNCERTAIN)
+PENDING_TYPES = ("send_failed", "login_expired", "media_download_failed", "voice_transcode_failed")
+PENDING_TYPE_TEXT = {
+    "send_failed": "发送失败",
+    "login_expired": "抖音登录失效",
+    "media_download_failed": "媒体下载失败",
+    "voice_transcode_failed": "语音转码失败",
 }
 JOB_STATUSES = ("pending", "sending", "done", "failed")  # failed = 死信（重试用完或再试也没用）
 ACCOUNT_STATES = ("stopped", "logging_in", "online", "reconnecting", "needs_login")
@@ -138,6 +159,78 @@ class TargetRef:
     kind: str  # group | private
     target_id: str  # 群号或 QQ 号
 
+    def to_dict(self) -> dict:
+        return {"adapter_id": self.adapter_id, "kind": self.kind, "target_id": self.target_id}
+
+
+def target_key_of(target: TargetRef) -> str:
+    return f"{target.adapter_id}:{target.kind}:{target.target_id}"
+
+
+@dataclass
+class TargetResource:
+    """QQ 目标资源（独立于规则，可被多条规则引用、可在界面里单独测试）。"""
+
+    id: str = field(default_factory=lambda: new_id("tgt"))
+    adapter: str = ""  # AstrBot 平台实例 id
+    kind: str = "group"  # group | private
+    value: str = ""  # 群号或 QQ 号（草稿目标可以为空）
+    display_name: str = ""  # 群名 / 备注名
+    remark: str = ""
+    enabled: bool = True
+    draft: bool = False  # 草稿：还没填群号/QQ 号，不能被规则引用
+    default_template_id: str = ""  # 这个目标默认用的模板；空 = 内置默认模板
+    last_test_at: float = 0.0
+    last_test_ok: bool | None = None
+
+    def is_draft(self) -> bool:
+        return bool(self.draft) or not str(self.value or "").strip()
+
+    def ref(self) -> TargetRef:
+        return TargetRef(adapter_id=self.adapter, kind=self.kind, target_id=str(self.value or ""))
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "adapter": self.adapter,
+            "kind": self.kind,
+            "value": str(self.value or ""),
+            "display_name": self.display_name,
+            "remark": self.remark,
+            "enabled": bool(self.enabled),
+            "draft": self.is_draft(),
+            "default_template_id": self.default_template_id,
+            "last_test_at": float(self.last_test_at or 0.0),
+            "last_test_ok": self.last_test_ok,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> TargetResource:
+        data = data if isinstance(data, dict) else {}
+        value = str(data.get("value") or "").strip()
+        last_ok = data.get("last_test_ok")
+        return cls(
+            id=str(data.get("id") or "").strip() or new_id("tgt"),
+            adapter=str(data.get("adapter") or data.get("adapter_id") or "").strip(),
+            kind=str(data.get("kind") or "group").strip(),
+            value=value,
+            display_name=str(data.get("display_name") or "").strip(),
+            remark=str(data.get("remark") or "").strip(),
+            enabled=bool(data.get("enabled", True)),
+            draft=bool(data.get("draft", False)) or not value,
+            default_template_id=str(data.get("default_template_id") or "").strip(),
+            last_test_at=_to_float(data.get("last_test_at")),
+            last_test_ok=last_ok if isinstance(last_ok, bool) else None,
+        )
+
+
+@dataclass
+class RouteTarget:
+    """规则里的目标项：引用目标资源 + 这个规则给它用的模板（空 = 用目标默认模板）。"""
+
+    target_id: str
+    template_id: str = ""
+
 
 @dataclass
 class Route:
@@ -146,7 +239,13 @@ class Route:
     enabled: bool = True
     fallback: bool = False  # 兜底规则：仅当没有其他规则命中时使用
     match: Match = field(default_factory=Match)
-    targets: list[TargetRef] = field(default_factory=list)
+    target_refs: list[RouteTarget] = field(default_factory=list)  # 持久化：目标资源 id + 模板 id
+    targets: list[TargetRef] = field(default_factory=list)  # 运行时：由服务层按目标资源解析出来
+    target_templates: dict[str, str] = field(default_factory=dict)  # 运行时：目标键 → 模板 id
+
+    def template_for(self, target: TargetRef) -> str:
+        """这条规则给某个目标指定的模板 id（空 = 没指定）。"""
+        return str(self.target_templates.get(target_key_of(target)) or "")
 
     def to_dict(self) -> dict:
         return {
@@ -158,14 +257,12 @@ class Route:
                 "sources": [{"kind": s.kind, "id": s.id} for s in self.match.sources],
                 "types": list(self.match.types),
             },
+            # 持久化写法是「目标资源引用」；没有引用时退回旧的内嵌写法（兼容从旧数据直接加载的规则）
             "targets": [
-                {
-                    "adapter_id": t.adapter_id,
-                    "kind": t.kind,
-                    "target_id": t.target_id,
-                }
-                for t in self.targets
-            ],
+                {"target_id": t.target_id, "template_id": t.template_id}
+                for t in self.target_refs
+            ]
+            or [t.to_dict() for t in self.targets],
         }
 
     @classmethod
@@ -176,16 +273,25 @@ class Route:
         for s in m.get("sources") or []:
             if isinstance(s, dict) and s.get("kind") in SOURCE_KINDS and str(s.get("id") or ""):
                 sources.append(SourceRef(kind=str(s["kind"]), id=str(s["id"])))
-        targets: list[TargetRef] = []
+        refs: list[RouteTarget] = []
+        inline: list[TargetRef] = []
         for t in data.get("targets") or []:
             if not isinstance(t, dict):
+                continue
+            if str(t.get("target_id") or "").strip() and not t.get("adapter_id"):
+                refs.append(
+                    RouteTarget(
+                        target_id=str(t["target_id"]).strip(),
+                        template_id=str(t.get("template_id") or "").strip(),
+                    )
+                )
                 continue
             adapter_id = str(t.get("adapter_id") or "")
             kind = str(t.get("kind") or "")
             target_id = str(t.get("target_id") or "")
             if not adapter_id or kind not in TARGET_KINDS or not target_id:
                 continue
-            targets.append(TargetRef(adapter_id=adapter_id, kind=kind, target_id=target_id))
+            inline.append(TargetRef(adapter_id=adapter_id, kind=kind, target_id=target_id))
         types = [str(x) for x in (m.get("types") or []) if str(x) in MESSAGE_KINDS]
         return cls(
             id=str(data.get("id") or new_id("route")),
@@ -193,8 +299,54 @@ class Route:
             enabled=bool(data.get("enabled", True)),
             fallback=bool(data.get("fallback", False)),
             match=Match(sources=sources, types=types),
-            targets=targets,
+            target_refs=refs,
+            targets=inline,
         )
+
+
+@dataclass
+class Template:
+    """消息模板（流式纵向布局 + Row 行容器 + 语义积木）。blocks 是 JSON 友好的 dict 列表。"""
+
+    id: str = field(default_factory=lambda: new_id("tpl"))
+    name: str = ""
+    blocks: list[dict[str, Any]] = field(default_factory=list)
+    builtin: bool = False  # 内置默认模板：不能删、不能改（可以复制后改）
+    preset: str = ""  # 从哪个预设创建（群消息卡 / 视频分享卡 / 纯文本提醒）
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "blocks": [dict(b) if isinstance(b, dict) else b for b in self.blocks],
+            "builtin": bool(self.builtin),
+            "preset": self.preset,
+            "created_at": float(self.created_at or 0.0),
+            "updated_at": float(self.updated_at or 0.0),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Template:
+        data = data if isinstance(data, dict) else {}
+        blocks = data.get("blocks")
+        return cls(
+            id=str(data.get("id") or "").strip() or new_id("tpl"),
+            name=str(data.get("name") or "").strip(),
+            blocks=[b for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else [],
+            builtin=bool(data.get("builtin", False)),
+            preset=str(data.get("preset") or ""),
+            created_at=_to_float(data.get("created_at")),
+            updated_at=_to_float(data.get("updated_at")),
+        )
+
+
+def _to_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 # ============================================================
@@ -235,6 +387,9 @@ class DeliveryJob:
     last_error: str = ""
     created_at: float = field(default_factory=time.time)
     progress: int = 0  # 这条消息拆成多条 QQ 消息发时，已经发出去几条（重试从下一条接着发，不重发已成功的）
+    ignored: bool = False  # 用户已忽略这条失败（仍算失败，但不再出现在待处理里）
+    ignored_at: float = 0.0
+    failure_kind: str = ""  # FAILURE_KINDS 之一：决定能不能「立即重试」
 
 
 # ============================================================
@@ -249,6 +404,19 @@ class ActivityEvent:
     ok: bool = True
     summary: str = ""
     detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PendingIssue:
+    """需要用户处理的问题（媒体下载失败 / 语音转码失败等；登录失效和发送失败另有来源）。"""
+
+    id: str = field(default_factory=lambda: new_id("issue"))
+    type: str = "media_download_failed"  # PENDING_TYPES 之一
+    status: str = "open"  # open | ignored | resolved
+    summary: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
 
 
 @dataclass

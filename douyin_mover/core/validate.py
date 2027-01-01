@@ -1,14 +1,19 @@
-"""规则与设置的校验（纯逻辑）：给保存接口用，返回中文问题列表，空列表 = 通过。
+"""规则、目标与设置的校验（纯逻辑）：给保存接口用，返回中文问题列表，空列表 = 通过。
 
-风格参考 mcp-schema-bridge 的「问题条目」：每条问题都带定位（第几条规则 / 规则名），
+风格参考 mcp-schema-bridge 的「问题条目」：每条问题都带定位（第几条规则 / 规则名 / 目标名），
 界面直接列出来给用户改，不用猜哪里错了。
+
+规则里的目标引用「目标资源」（target_id + template_id）：
+- 目标必须存在、不能是没填完的草稿目标；
+- 模板必须存在；规则启用时引用的模板必须通过硬校验（见 core/templates.py）。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .model import MESSAGE_KINDS, SOURCE_KINDS, TARGET_KINDS, Route
+from .model import MESSAGE_KINDS, SOURCE_KINDS, TARGET_KINDS, Route, TargetResource
+from .templates import split_issues, validate_template
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 _SETTING_KEYS = {
@@ -41,10 +46,142 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _check_target(target: Any, name: str, platform_ids: set[str] | None) -> list[str]:
+def _target_dict(target: Any) -> dict:
+    if isinstance(target, TargetResource):
+        return target.to_dict()
+    return target if isinstance(target, dict) else {}
+
+
+def _target_label(data: dict) -> str:
+    name = str(data.get("display_name") or "").strip()
+    value = str(data.get("value") or "").strip()
+    if name:
+        return name
+    if value:
+        return value
+    return str(data.get("id") or "未命名目标")
+
+
+def _is_official(adapter: str, platform_types: dict[str, str] | None) -> bool:
+    ptype = ""
+    if platform_types and adapter in platform_types:
+        ptype = str(platform_types.get(adapter) or "")
+    if not ptype:
+        ptype = adapter
+    return ptype.lower().startswith("qq_official")
+
+
+def validate_target(
+    target: Any,
+    *,
+    platform_ids: set[str] | None = None,
+    platform_types: dict[str, str] | None = None,
+) -> list[str]:
+    """校验一个 QQ 目标资源。"""
+    if not isinstance(target, TargetResource | dict):
+        return ["目标格式不正确"]
+    data = _target_dict(target)
+    label = _target_label(data)
+    issues: list[str] = []
+    adapter = str(data.get("adapter") or data.get("adapter_id") or "").strip()
+    kind = str(data.get("kind") or "").strip()
+    value = str(data.get("value") or "").strip()
+    draft = bool(data.get("draft", False)) or not value
+    if kind not in TARGET_KINDS:
+        issues.append(f"目标「{label}」的类型不正确（只能是群聊或私聊）")
+    elif kind == "private" and _is_official(adapter, platform_types):
+        issues.append(f"目标「{label}」：QQ 官方机器人只能发到群聊，不能私聊")
+    if draft:
+        # 草稿目标：可以还没填完（缺平台 / 群号 / QQ 号），已填的部分仍然要合法
+        if adapter and platform_ids is not None and adapter not in platform_ids:
+            issues.append(f"目标「{label}」的平台「{adapter}」不存在")
+        if value and not value.isdigit():
+            issues.append(f"目标「{label}」的会话编号只能是数字")
+    else:
+        if not adapter:
+            issues.append(f"目标「{label}」缺少平台")
+        elif platform_ids is not None and adapter not in platform_ids:
+            issues.append(f"目标「{label}」的平台「{adapter}」不存在")
+        if not value.isdigit():
+            issues.append(f"目标「{label}」的会话编号只能是数字")
+    if len(str(data.get("display_name") or "")) > 80:
+        issues.append(f"目标「{label}」的名称太长（最多 80 个字）")
+    return issues
+
+
+def validate_targets(
+    targets: Any,
+    *,
+    platform_ids: set[str] | None = None,
+    platform_types: dict[str, str] | None = None,
+) -> list[str]:
+    """校验目标列表（id 唯一 + 每个目标合法）。"""
+    if not isinstance(targets, list):
+        return ["目标列表格式不正确"]
+    issues: list[str] = []
+    seen: set[str] = set()
+    for raw in targets:
+        data = _target_dict(raw)
+        tid = str(data.get("id") or "").strip()
+        if not tid:
+            issues.append("目标缺少 id")
+        elif tid in seen:
+            issues.append(f"目标 id 重复：{tid}")
+        if tid:
+            seen.add(tid)
+        issues.extend(validate_target(data, platform_ids=platform_ids, platform_types=platform_types))
+    return issues
+
+
+def _check_target(
+    target: Any,
+    name: str,
+    platform_ids: set[str] | None,
+    *,
+    targets: dict[str, TargetResource] | None = None,
+    templates: dict[str, Any] | None = None,
+    platform_types: dict[str, str] | None = None,
+    mode: str = "enable",
+) -> list[str]:
     issues: list[str] = []
     if not isinstance(target, dict):
         return [f"规则「{name}」的目标格式不正确"]
+    if "target_id" in target and not target.get("adapter_id"):
+        tid = str(target.get("target_id") or "").strip()
+        template_id = str(target.get("template_id") or "").strip()
+        if targets is not None:
+            res = targets.get(tid)
+            if res is None:
+                issues.append(f"规则「{name}」引用的目标「{tid}」不存在")
+            else:
+                rdata = _target_dict(res)
+                label = _target_label(rdata)
+                if bool(rdata.get("draft", False)) or not str(rdata.get("value") or "").strip():
+                    issues.append(f"规则「{name}」引用的目标「{label}」还没填完（草稿目标不能用在规则里）")
+                if not bool(rdata.get("enabled", True)):
+                    issues.append(f"规则「{name}」引用的目标「{label}」已停用")
+        elif not tid:
+            issues.append(f"规则「{name}」的目标缺少目标 id")
+        if template_id and templates is not None:
+            tpl = templates.get(template_id)
+            if tpl is None:
+                issues.append(f"规则「{name}」引用的模板「{template_id}」不存在")
+            elif mode != "draft":
+                adapter = ""
+                res = targets.get(tid) if targets is not None else None
+                if res is not None:
+                    rdata = _target_dict(res)
+                    adapter = str(rdata.get("adapter") or rdata.get("adapter_id") or "")
+                ptype = ""
+                if platform_types and adapter in platform_types:
+                    ptype = str(platform_types.get(adapter) or "")
+                errors, _ = split_issues(validate_template(tpl, platform_type=ptype, require_name=False))
+                for err in errors:
+                    where = f"（积木 {err.get('block_id') or err.get('path')}）" if err.get("block_id") else ""
+                    issues.append(f"规则「{name}」的模板不能用：{err.get('message', '')}{where}")
+        return issues
+
+    # 旧式内嵌目标（没有目标资源时的兼容校验）
     adapter_id = str(target.get("adapter_id") or "").strip()
     kind = str(target.get("kind") or "").strip()
     target_id = str(target.get("target_id") or "").strip()
@@ -59,10 +196,20 @@ def _check_target(target: Any, name: str, platform_ids: set[str] | None) -> list
     return issues
 
 
-def validate_routes(routes: Any, platform_ids: set[str] | None = None) -> list[str]:
+def validate_routes(
+    routes: Any,
+    platform_ids: set[str] | None = None,
+    *,
+    targets: dict[str, TargetResource] | None = None,
+    templates: dict[str, Any] | None = None,
+    platform_types: dict[str, str] | None = None,
+    mode: str = "enable",
+) -> list[str]:
     """校验规则列表（Route 或原始 dict 均可）。
 
     platform_ids 传 None 表示不检查该项（例如还没加载平台列表）。
+    targets / templates 传了表示规则目标是「目标资源引用」并检查引用是否存在。
+    mode="draft" 允许停用的草稿规则引用有软/硬问题的模板（只提示，不拦保存）。
     """
     if not isinstance(routes, list):
         return ["规则列表格式不正确"]
@@ -97,14 +244,24 @@ def validate_routes(routes: Any, platform_ids: set[str] | None = None) -> list[s
             if t not in MESSAGE_KINDS:
                 issues.append(f"规则「{name}」的消息类型不正确：{t}")
 
-        targets = data.get("targets") or []
-        if not isinstance(targets, list):
+        rule_targets = data.get("targets") or []
+        if not isinstance(rule_targets, list):
             issues.append(f"规则「{name}」的目标列表格式不正确")
-            targets = []
-        if not targets:
+            rule_targets = []
+        if not rule_targets:
             issues.append(f"规则「{name}」没有目标")
-        for t in targets:
-            issues.extend(_check_target(t, name, platform_ids))
+        for t in rule_targets:
+            issues.extend(
+                _check_target(
+                    t,
+                    name,
+                    platform_ids,
+                    targets=targets,
+                    templates=templates,
+                    platform_types=platform_types,
+                    mode=mode,
+                )
+            )
     return issues
 
 

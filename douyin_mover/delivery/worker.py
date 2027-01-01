@@ -23,7 +23,13 @@ from collections.abc import Callable
 from typing import Any
 
 from ..core import policy
-from ..core.model import DeliveryJob, TargetRef
+from ..core.model import (
+    FAILURE_NON_RETRYABLE,
+    FAILURE_RETRYABLE,
+    FAILURE_UNCERTAIN,
+    DeliveryJob,
+    TargetRef,
+)
 from .health import TargetHealth
 from .ports import QqSink, SendError
 from .queue import DeliveryQueue
@@ -97,6 +103,9 @@ class DeliveryWorker:
         self._last_error = ""
         self._supports_start = _accepts_start(sink.send)
         self._prune_count = 0
+        # 发送通道快照（按平台实例）：最近一次发送成功 / 失败的时间与原因
+        self._channels: dict[str, dict[str, Any]] = {}
+        self._last_tick = 0.0
 
     @property
     def running(self) -> bool:
@@ -131,10 +140,20 @@ class DeliveryWorker:
                 "failed": self._failed,
                 "retries": self._retries,
                 "last_error": self._last_error,
+                "last_tick": self._last_tick,
+                "channels": {k: dict(v) for k, v in self._channels.items()},
             }
         if self._health is not None:
             out["targets"] = self._health.snapshot()
         return out
+
+    def _channel(self, adapter_id: str) -> dict[str, Any]:
+        key = str(adapter_id or "")
+        item = self._channels.get(key)
+        if item is None:
+            item = {"last_success_at": 0.0, "last_error": "", "last_error_at": 0.0, "sent": 0, "failed": 0}
+            self._channels[key] = item
+        return item
 
     def _settings_now(self) -> dict[str, Any]:
         value = self._settings() if callable(self._settings) else self._settings
@@ -199,6 +218,9 @@ class DeliveryWorker:
                 with self._lock:
                     self._retries += 1
                     self._last_error = err
+                    ch = self._channel(job.target.adapter_id)
+                    ch["last_error"] = err
+                    ch["last_error_at"] = now
                 logger.warning(
                     "[douyin_mover] 发送失败，%.0f 秒后重试（第 %s 次）：%s",
                     delay,
@@ -206,16 +228,29 @@ class DeliveryWorker:
                     err,
                 )
                 return True
-            failed = self._queue.mark_failed(job.id, err, now=now) or job
+            if not retryable:
+                kind = FAILURE_NON_RETRYABLE
+            elif getattr(exc, "uncertain", False):
+                kind = FAILURE_UNCERTAIN
+            else:
+                kind = FAILURE_RETRYABLE
+            failed = self._queue.mark_failed(job.id, err, now=now, failure_kind=kind) or job
             with self._lock:
                 self._failed += 1
                 self._last_error = err
+                ch = self._channel(job.target.adapter_id)
+                ch["last_error"] = err
+                ch["last_error_at"] = now
+                ch["failed"] = int(ch.get("failed", 0)) + 1
             self._notify(failed, False, err)
             return True
         self._queue.mark_done(job.id)
         previous_failures = health.record_success(key) if health is not None else 0
         with self._lock:
             self._sent += 1
+            ch = self._channel(job.target.adapter_id)
+            ch["last_success_at"] = now
+            ch["sent"] = int(ch.get("sent", 0)) + 1
         self._notify(job, True, "")
         if previous_failures:
             self._notify_recovered(job.target, previous_failures)
@@ -254,6 +289,7 @@ class DeliveryWorker:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            self._last_tick = self._clock()
             try:
                 worked = self.run_once()
             except Exception:

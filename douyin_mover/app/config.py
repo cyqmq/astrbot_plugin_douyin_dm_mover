@@ -1,11 +1,14 @@
-"""2.0 数据目录配置：rules.json / settings.json 的读写。
+"""2.0 数据目录配置：rules.json / settings.json / targets.json / templates.json 的读写。
 
 - 2.0 的设置以数据目录的 settings.json 为唯一来源（默认值来自 core.defaults，文件里只保存改过的项）；
   AstrBot 插件配置（旧版 _conf_schema.json 那套）只作为旧数据转换的输入，不参与 2.0 运行；
-- 规则存 rules.json（结构：{"version": 1, "routes": [...]}）；
+- 规则存 rules.json（结构：{"version": 1, "routes": [...]}），规则的目标项引用目标资源
+  （{"target_id": "tgt_…", "template_id": "tpl_…"}），运行时由 targets.json 解析成实际发送目标；
+- 目标资源存 targets.json（{"version": 1, "targets": [...]}），模板存 templates.json
+  （{"version": 1, "templates": [...]}）；内置默认模板不落盘，永远可用；
 - 原子写入（先写临时文件再改名），写到一半断电不会留下半个文件；
 - 文件损坏（读不出来或格式不对）时改名为 <文件名>.broken-<时间> 留证，再用默认值继续，不静默丢；
-- 保存前校验（core.validate），不通过抛 ConfigError（带中文问题列表）。
+- 保存前校验（core.validate / core.templates），不通过抛 ConfigError（带中文问题列表）。
 """
 
 from __future__ import annotations
@@ -22,27 +25,45 @@ from pathlib import Path
 from typing import Any
 
 from ..core import defaults
-from ..core.model import Route
-from ..core.validate import validate_routes, validate_settings
+from ..core.model import Route, TargetRef, TargetResource, Template, target_key_of
+from ..core.templates import (
+    DEFAULT_TEMPLATE_ID,
+    default_template,
+    split_issues,
+    validate_template,
+)
+from ..core.validate import validate_routes, validate_settings, validate_targets
 
 logger = logging.getLogger("douyin_mover.config")
 
-__all__ = ["ConfigError", "ConfigStore", "schema_defaults"]
+__all__ = ["ConfigError", "ConfigStore", "resolve_route_targets", "schema_defaults", "templates_map"]
 
 RULES_FILE = "rules.json"
 SETTINGS_FILE = "settings.json"
+TARGETS_FILE = "targets.json"
+TEMPLATES_FILE = "templates.json"
 
 
 class ConfigError(ValueError):
     """配置校验没通过：issues 是给人看的中文问题列表。"""
 
-    def __init__(self, issues: list[str], detail: str = ""):
+    def __init__(self, issues: list[str], detail: str = "", problems: list[dict[str, Any]] | None = None):
         self.issues = [str(x) for x in (issues or [])]
+        self.problems = [dict(p) for p in (problems or [])]
         super().__init__(detail or "；".join(self.issues) or "配置不正确")
 
 
+def templates_map(custom: list[Template] | None) -> dict[str, Template]:
+    """全部可用模板：内置默认模板 + 用户模板（同 id 时用户模板优先，但不允许覆盖内置 id）。"""
+    out: dict[str, Template] = {DEFAULT_TEMPLATE_ID: default_template()}
+    for tpl in custom or []:
+        if tpl.id and tpl.id != DEFAULT_TEMPLATE_ID:
+            out[tpl.id] = tpl
+    return out
+
+
 class ConfigStore:
-    """数据目录里 rules.json / settings.json 的读写（线程安全）。"""
+    """数据目录里 rules.json / settings.json / targets.json / templates.json 的读写（线程安全）。"""
 
     def __init__(self, data_dir: str | os.PathLike, *, clock: Callable[[], float] = time.time):
         self._dir = Path(data_dir)
@@ -64,11 +85,23 @@ class ConfigStore:
     def settings_path(self) -> Path:
         return self._dir / SETTINGS_FILE
 
+    @property
+    def targets_path(self) -> Path:
+        return self._dir / TARGETS_FILE
+
+    @property
+    def templates_path(self) -> Path:
+        return self._dir / TEMPLATES_FILE
+
     # ------------------------------------------------------------------
     # 读
     # ------------------------------------------------------------------
-    def load_routes(self) -> list[Route]:
-        """读取规则；文件不存在返回空列表，损坏时留证备份后返回空列表。"""
+    def load_routes(self, targets: dict[str, TargetResource] | None = None) -> list[Route]:
+        """读取规则；文件不存在返回空列表，损坏时留证备份后返回空列表。
+
+        targets：目标资源表（id → 目标）；传了就顺便把规则里的目标引用解析成实际发送目标
+        （草稿目标、已停用目标不解析，不会发出去）。
+        """
         with self._lock:
             ok, data = self._read_json(self.rules_path)
             if not ok:
@@ -91,7 +124,9 @@ class ConfigStore:
                 if not str(item.get("name") or "").strip():
                     continue
                 route = Route.from_dict(item)
-                if not route.targets:
+                if targets is not None:
+                    resolve_route_targets(route, targets)
+                if not route.targets and not route.target_refs:
                     continue
                 routes.append(route)
             return routes
@@ -116,16 +151,81 @@ class ConfigStore:
                 merged[key] = copy.deepcopy(value)
             return merged
 
+    def load_targets(self) -> list[TargetResource]:
+        """读取目标资源；文件不存在或损坏返回空列表。"""
+        with self._lock:
+            ok, data = self._read_json(self.targets_path)
+            if not ok or data is None:
+                return []
+            raw = data.get("targets") if isinstance(data, dict) else data
+            if not isinstance(raw, list):
+                self._backup_broken(self.targets_path)
+                return []
+            out: list[TargetResource] = []
+            seen: set[str] = set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                tid = str(item.get("id") or "").strip()
+                if not tid or tid in seen:
+                    continue
+                seen.add(tid)
+                out.append(TargetResource.from_dict(item))
+            return out
+
+    def load_templates(self) -> list[Template]:
+        """读取用户模板（不含内置默认模板）；文件不存在或损坏返回空列表。"""
+        with self._lock:
+            ok, data = self._read_json(self.templates_path)
+            if not ok or data is None:
+                return []
+            raw = data.get("templates") if isinstance(data, dict) else data
+            if not isinstance(raw, list):
+                self._backup_broken(self.templates_path)
+                return []
+            out: list[Template] = []
+            seen: set[str] = set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                tpl = Template.from_dict(item)
+                if tpl.id == DEFAULT_TEMPLATE_ID or tpl.id in seen:
+                    continue
+                seen.add(tpl.id)
+                out.append(tpl)
+            return out
+
     # ------------------------------------------------------------------
     # 写
     # ------------------------------------------------------------------
-    def save_routes(self, routes: Any, *, platform_ids: set[str] | None = None) -> list[Route]:
+    def save_routes(
+        self,
+        routes: Any,
+        *,
+        platform_ids: set[str] | None = None,
+        targets: dict[str, TargetResource] | None = None,
+        templates: dict[str, Template] | None = None,
+        platform_types: dict[str, str] | None = None,
+        mode: str = "enable",
+    ) -> list[Route]:
         """校验并保存规则（整体替换）；校验不通过抛 ConfigError。"""
         raw = [r.to_dict() if isinstance(r, Route) else r for r in (routes or [])] if isinstance(routes, list) else routes
-        issues = validate_routes(raw, platform_ids)
+        issues = validate_routes(
+            raw,
+            platform_ids,
+            targets=targets,
+            templates=templates,
+            platform_types=platform_types,
+            mode=mode,
+        )
         if issues:
             raise ConfigError(issues)
-        parsed = [Route.from_dict(r) for r in raw]
+        parsed: list[Route] = []
+        for item in raw:
+            route = Route.from_dict(item)
+            if targets is not None:
+                resolve_route_targets(route, targets)
+            parsed.append(route)
         payload = {"version": defaults.DATA_VERSION, "routes": [r.to_dict() for r in parsed]}
         with self._lock:
             self._write_json(self.rules_path, payload)
@@ -146,6 +246,58 @@ class ConfigStore:
         with self._lock:
             self._write_json(self.settings_path, payload)
         return merged
+
+    def save_targets(
+        self,
+        targets: Any,
+        *,
+        platform_ids: set[str] | None = None,
+        platform_types: dict[str, str] | None = None,
+    ) -> list[TargetResource]:
+        """校验并保存目标资源（整体替换）；校验不通过抛 ConfigError。"""
+        raw = (
+            [t.to_dict() if isinstance(t, TargetResource) else t for t in (targets or [])]
+            if isinstance(targets, list)
+            else targets
+        )
+        issues = validate_targets(raw, platform_ids=platform_ids, platform_types=platform_types)
+        if issues:
+            raise ConfigError(issues)
+        parsed = [TargetResource.from_dict(r) for r in raw]
+        payload = {"version": defaults.DATA_VERSION, "targets": [t.to_dict() for t in parsed]}
+        with self._lock:
+            self._write_json(self.targets_path, payload)
+        return parsed
+
+    def save_templates(self, templates: Any) -> list[Template]:
+        """校验并保存用户模板（整体替换）；硬错误抛 ConfigError（带积木定位），软警告允许保存。"""
+        if not isinstance(templates, list):
+            raise ConfigError(["模板列表格式不正确"])
+        raw = [t.to_dict() if isinstance(t, Template) else t for t in templates]
+        issues: list[str] = []
+        problems: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        parsed: list[Template] = []
+        for item in raw:
+            tpl = Template.from_dict(item)
+            if tpl.id == DEFAULT_TEMPLATE_ID:
+                issues.append("内置默认模板不能修改，请复制后再改")
+                continue
+            if tpl.id in seen:
+                issues.append(f"模板 id 重复：{tpl.id}")
+                continue
+            seen.add(tpl.id)
+            errors, _warnings = split_issues(validate_template(tpl))
+            for err in errors:
+                issues.append(f"模板「{tpl.name or tpl.id}」：{err.get('message', '')}")
+                problems.append({**err, "template_id": tpl.id, "template_name": tpl.name})
+            parsed.append(tpl)
+        if issues:
+            raise ConfigError(issues, problems=problems)
+        payload = {"version": defaults.DATA_VERSION, "templates": [t.to_dict() for t in parsed]}
+        with self._lock:
+            self._write_json(self.templates_path, payload)
+        return parsed
 
     # ------------------------------------------------------------------
     # 内部
@@ -188,6 +340,29 @@ class ConfigStore:
         text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
+
+
+def resolve_route_targets(route: Route, targets: dict[str, TargetResource]) -> None:
+    """把规则里的目标引用解析成实际发送目标 + 每个目标的模板 id。"""
+    if not route.target_refs and route.targets:
+        # 旧式内嵌目标（还没转成目标资源引用）：原样保留，不做草稿 / 停用过滤
+        return
+    resolved: list[TargetRef] = []
+    templates_for: dict[str, str] = {}
+    seen: set[str] = set()
+    for ref in route.target_refs:
+        res = targets.get(ref.target_id)
+        if res is None or res.is_draft() or not res.enabled:
+            continue
+        tref = res.ref()
+        key = target_key_of(tref)
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved.append(tref)
+        templates_for[key] = ref.template_id or res.default_template_id or ""
+    route.targets = resolved
+    route.target_templates = templates_for
 
 
 def schema_defaults(schema_path: str | os.PathLike) -> dict[str, Any]:
