@@ -162,10 +162,49 @@ class MessageBuilder:
                 return True
         return "{image_url}" in str(tpl.get("content") or "")
 
+    @staticmethod
+    def _is_flat_inline(b: dict) -> bool:
+        """扁平卡「行内文本」积木：无 data + kind 为 text/desc（同一 y 的连续块合并为一行，空格分隔）。"""
+        return (
+            isinstance(b, dict)
+            and b.get("data") is None
+            and str(b.get("kind") or "") in ("text", "desc")
+        )
+
+    @staticmethod
+    def _flat_y(b: dict) -> int:
+        try:
+            return int(b.get("y") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _merge_inline_rows(self, blocks: list[dict]) -> list[dict]:
+        """把同一 y 的连续行内文本扁平块合并为一个文本块（label 以空格拼接）。
+
+        前端编辑器「卡片左右拼装」写回同一 y 的多个文本积木；QQ 文本流不支持多列，
+        这里把它们拼成一行，保证预览与转发一致。按钮同 y 仍由 _button_ys 合并为 ActionRow。
+        """
+        out: list[dict] = []
+        for b in blocks or []:
+            if (
+                self._is_flat_inline(b)
+                and out
+                and self._is_flat_inline(out[-1])
+                and self._flat_y(out[-1]) == self._flat_y(b)
+            ):
+                prev = dict(out[-1])
+                left = str(prev.get("label") or "").strip()
+                right = str(b.get("label") or "").strip()
+                prev["label"] = f"{left} {right}".strip()
+                out[-1] = prev
+            else:
+                out.append(b)
+        return out
+
     def _render_blocks(self, blocks: list[dict], ctx: dict, markdown: bool = True) -> str:
         """积木序列 → 文本（占位符由 _render_text 统一替换）。"""
         parts = []
-        for b in blocks or []:
+        for b in self._merge_inline_rows(blocks):
             t = b.get("type")
             # 扁平卡（测试页几何装配）：无 data 且有 kind → 按 kind 渲染；主线 data 积木不受影响。
             # 放在循环顶部避免被 t=="image"/t=="button" 分支抢先（扁平卡 type 是粗分类 image/button）。

@@ -110,6 +110,15 @@ export function deriveKind(b) {
 
 export const isVideoKind = k => k === 'video' || k === 'video_url'
 export const isButtonKind = k => k === 'button' || k === 'link'
+// 行内文本：同一 y 的连续 text/desc 积木合并为一行（空格分隔），与后端 _merge_inline_rows 对齐
+export const isInlineTextKind = k => k === 'text' || k === 'desc'
+// 可同行的两类积木：按钮（ActionRow 一行多钮）与行内文本（文本行）
+export function sameRowCat(a, b) {
+  if (!a || !b) return false
+  if (isButtonKind(a.kind) && isButtonKind(b.kind)) return true
+  if (isInlineTextKind(a.kind) && isInlineTextKind(b.kind)) return true
+  return false
+}
 
 // 积木库（含占位符预设）：点击后追加到模板
 export const PALETTE_CATS = [
@@ -182,9 +191,10 @@ export function normalizeBlock(b, idx = 0) {
   return out
 }
 
-// 顺序归一化：把数组顺序写回 y/x，保留「连续按钮同 y = 同一行」的分组。
+// 顺序归一化：把数组顺序写回 y/x，保留「连续同行块同 y = 同一行」的分组。
 //   - 普通积木独占一行：y = row * ROW_H, x = 0
-//   - 同一行的连续按钮：y 相同，x 递增（0,1,2…），与后端 _button_ys / _button_groups 语义一致
+//   - 同一行的连续按钮：y 相同，x 递增（0,1,2…），后端合并为一行 ActionRow（每行最多 5 个）
+//   - 同一行的连续 text/desc：y 相同，x 递增，后端合并为一行文本（空格分隔）
 export function assignOrder(blocks) {
   const list = Array.isArray(blocks) ? blocks : []
   const origY = list.map(b => Number(b && b.y) || 0)
@@ -194,7 +204,7 @@ export function assignOrder(blocks) {
     if (!b) return
     if (i > 0) {
       const prev = list[i - 1]
-      const sameRow = isButtonKind(b.kind) && prev && isButtonKind(prev.kind) && origY[i] === origY[i - 1]
+      const sameRow = sameRowCat(prev, b) && origY[i] === origY[i - 1]
       if (sameRow) col += 1
       else { row += 1; col = 0 }
     }
@@ -238,15 +248,15 @@ export function applyOrder(blocks) {
   return assignOrder(blocks)
 }
 
-// 返回第 i 块所在的按钮行信息：{ pos, total }（仅按钮且行内 >1 时 total>1）
+// 返回第 i 块所在行的信息：{ pos, total }（仅可同行积木且行内 >1 时 total>1）
 export function rowInfo(blocks, i) {
   const list = Array.isArray(blocks) ? blocks : []
   const b = list[i]
-  if (!b || !isButtonKind(b.kind)) return { pos: 0, total: 1 }
+  if (!b) return { pos: 0, total: 1 }
   let start = i
-  while (start > 0 && isButtonKind(list[start - 1].kind) && Number(list[start - 1].y) === Number(b.y)) start -= 1
+  while (start > 0 && sameRowCat(list[start - 1], b) && Number(list[start - 1].y) === Number(b.y)) start -= 1
   let end = i
-  while (end < list.length - 1 && isButtonKind(list[end + 1].kind) && Number(list[end + 1].y) === Number(b.y)) end += 1
+  while (end < list.length - 1 && sameRowCat(b, list[end + 1]) && Number(list[end + 1].y) === Number(b.y)) end += 1
   return { pos: i - start, total: end - start + 1 }
 }
 

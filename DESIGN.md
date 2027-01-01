@@ -676,7 +676,7 @@ class DouyinForwardPlugin(Star):
 - **页面**：`OverviewTab`（Hero + 指标卡 + 搬运链路 + 最近动态）、`ReceiverTab`（连接状态、指标、连接与游标、断线补拉、
   接收配置、接收链路日志、立即补拉）、`RoutesTab`（统计条 + 「路由编辑 / 来源与目标 / 拓扑总览」三种模式；表单化配置路由与目标，
   `TopologyFlow` 以 `readonly` 只读总览展示关系）、`MonitorTab`（记录/发信者切换、搜索、仅失败）、
-  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（1.52.0 重做为线性积木列表 + 积木库 + 常驻实时预览；1.53.0 支持按钮同行/拆行与「信息行」预设，
+  `LogsTab`（级别分段筛选、搜索、复制筛选结果、清空）、`FriendsTab`、`GroupsTab`、`CardsTestTab`（1.52.0 重做为积木行列表 + 积木库 + 常驻实时预览；1.53.0 支持按钮同行/拆行与「信息行」预设；1.54.0 支持卡片左右并排拼装成一行，后端 `_merge_inline_rows` 将同 y 文本块合并为一行，
   元数据与校验在 `components/cards/kindInfo.js`；旧 A/B/C/D 组件保留为未挂载文件）、
   `PolicyTab`、`SettingsTab`（外观与高级 + 分组配置）；配置表单由 `ConfigTab` + `ConfigField` 按 schema 类型渲染
   （select/bool 开关/int/UMO/JSON/名单 chips）。

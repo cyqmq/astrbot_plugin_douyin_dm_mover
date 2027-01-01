@@ -291,6 +291,37 @@ def test_render_blocks_replaces_placeholders():
     assert out == "标题 - 小明\n\n标题\n\n描述"
 
 
+def test_render_blocks_merges_same_row_inline_text():
+    """同一 y 的连续文本/描述积木合并为一行（空格分隔），不同 y 仍分行。"""
+    builder = _builder()
+    ctx = {
+        "source": "抖音", "peer_name": "小明", "time": "12:00",
+        "title": "标题", "desc": "描述", "link": "https://www.douyin.com/video/9",
+        "image_url": "https://img/1.jpg", "video_url": "https://v/1.mp4",
+    }
+    blocks = [
+        {"type": "text", "kind": "text", "label": "{source}", "x": 0, "y": 0},
+        {"type": "text", "kind": "text", "label": "{time}", "x": 1, "y": 0},
+        {"type": "text", "kind": "desc", "label": "{peer_name}", "x": 2, "y": 0},
+        {"type": "text", "kind": "text", "label": "{title}", "x": 0, "y": 44},
+    ]
+    out = builder.render_blocks(blocks, ctx, markdown=True)
+    assert out == "抖音 12:00 小明\n\n标题"
+
+
+def test_render_blocks_same_row_buttons_not_merged_into_text():
+    """同 y 按钮不参与文本行合并（仍各自成标记，由 _button_groups 合并为 ActionRow）。"""
+    builder = _builder()
+    ctx = {"link": "https://www.douyin.com/video/9"}
+    blocks = [
+        {"type": "button", "kind": "button", "label": "A", "url": "{link}", "style": "primary", "x": 0, "y": 0},
+        {"type": "button", "kind": "link", "label": "B", "url": "{link}", "style": "default", "x": 1, "y": 0},
+    ]
+    out = builder.render_blocks(blocks, ctx, markdown=True)
+    assert "[[button:A|" in out and "[[button:B|" in out
+    assert "\n\n" in out
+
+
 def test_validate_block_valid_cases():
     assert validate_block({"type": "text", "data": {"text": "hello"}}) is None
     assert validate_block({"type": "text", "data": {"text": "标题:{title}"}}) is None

@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [1.54.0] - 2027-01-01
+
+### Added
+- **模板卡积木支持「卡片左右拼装成一行」**：同类积木（文本/描述，或按钮）可并排放在同一行。
+  - 编辑器按行分组展示：同一行的卡片在列表中左右并排（`.ce-row`），不再只是纵向堆叠。
+  - 添加同类积木自动并入相邻行；拖拽卡片到同类卡片旁边自动并排（`onDrop` 自动定行）；行内提供「同行 / 拆行」操作；复制文本积木到原行。
+  - 预览与线上同源：同一行文本以空格拼成一行，同一行按钮横向等宽排列（`.btn-row`）。
+- **后端 `message_builder` 同 y 行内文本合并**：`_merge_inline_rows` 把同一 `y` 的连续扁平 `text/desc` 积木以空格拼接为一行后渲染，
+  QQ 转发与预览一致；同 `y` 按钮仍由 `_button_ys/_button_groups` 合并为 ActionRow（每行 ≤5）。
+  新增单测 `test_render_blocks_merges_same_row_inline_text` / `test_render_blocks_same_row_buttons_not_merged_into_text`。
+
+### Changed
+- `kindInfo.assignOrder` / `rowInfo` 泛化为「同类同行」（按钮组或 text/desc 组）；`validateOrder` 与 `orderOnlyIssues` 增加按钮每行 ≤5。
+- 积木库提示更新为拼装说明；行内标记统一显示「同行 x/n」。
+
 ## [1.53.0] - 2027-01-01
 
 ### Added

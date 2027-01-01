@@ -7,13 +7,23 @@ import { placeholderToken } from './blockTypes.js'
 // 按钮预设色（与后端 model.BUTTON_STYLES 一致；仅白名单可下发，任意 hex 无法被 AstrBot 渲染）
 export const BUTTON_STYLES = ['primary', 'default', 'success', 'danger']
 
-// 渲染积木序列为消息内容（与后端 _render_blocks 同规则：media 用 \n\n 连接、空块跳过）
+// 扁平卡行内文本：同一 y 的连续 text/desc 合并为一行（空格分隔），与后端 _merge_inline_rows 对齐
+const isInlineFlat = (b) => !!b && !b.data && (b.kind === 'text' || b.kind === 'desc')
+
+// 渲染积木序列为消息内容（与后端 _render_blocks 同规则：块之间用 \n\n 连接、空块跳过；
+// 同 y 连续行内文本块以空格合并为一行）
 export function renderBlocks(blocks, ctx = {}, markdown = true) {
   if (!Array.isArray(blocks)) return ''
-  return (blocks || [])
-    .map((b) => renderSingleBlock(b, ctx, markdown))
-    .filter((s) => s)
-    .join('\n\n')
+  const parts = []
+  ;(blocks || []).forEach((b) => {
+    const s = renderSingleBlock(b, ctx, markdown)
+    if (!s) return
+    const inline = isInlineFlat(b)
+    const last = parts[parts.length - 1]
+    if (inline && last && last.inline && last.y === Number(b.y)) last.text += ' ' + s
+    else parts.push({ inline, y: Number(b && b.y), text: s })
+  })
+  return parts.map(p => p.text).join('\n\n')
 }
 
 // 单块渲染（原 switch 原样搬入，不改变任何 case 行为）
@@ -147,24 +157,28 @@ export function mdToHtml(s) {
 const isBtnKind = (b) => !!b && !b.data && (b.kind === 'button' || b.kind === 'link')
 
 // 完整预览：blocks → 内容 → 占位符 → HTML
-// 连续按钮同 y（同一行）→ 合并为 .btn-row 横向排列，对齐后端 _button_groups 的 ActionRow 行为
+// 同一行（同 y）的连续块合并渲染：
+//   - 按钮 → .btn-row 横向排列（对齐后端 _button_groups 的 ActionRow）
+//   - 行内文本 → 同一行（空格分隔，对齐后端 _merge_inline_rows）
 export function renderPreview(blocks, ctx = {}) {
   const list = Array.isArray(blocks) ? blocks : []
   const rows = []
   list.forEach((b) => {
     const btn = isBtnKind(b)
+    const inline = isInlineFlat(b)
     const y = Number(b && b.y)
     const last = rows[rows.length - 1]
-    if (btn && last && last.btn && last.y === y) last.items.push(b)
-    else rows.push({ btn, y, items: [b] })
+    if (last && last.y === y && ((btn && last.btn) || (inline && last.inline))) last.items.push(b)
+    else rows.push({ btn, inline, y, items: [b] })
   })
   return rows.map((r) => {
     const html = r.items
       .map((b) => mdToHtml(fillPlaceholders(renderSingleBlock(b, ctx, true), ctx)))
       .filter(Boolean)
-      .join(r.btn ? '' : '<br><br>')
+      .join(r.inline ? ' ' : r.btn ? '' : '<br><br>')
     if (!html) return ''
-    return r.btn && r.items.length > 1 ? `<div class="btn-row">${html}</div>` : html
+    if (r.btn && r.items.length > 1) return `<div class="btn-row">${html}</div>`
+    return html
   }).filter(Boolean).join('<br><br>')
 }
 

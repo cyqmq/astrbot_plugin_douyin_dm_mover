@@ -1,13 +1,14 @@
 <script setup>
-// 模板卡编辑页：线性积木列表 + 积木库 + 常驻实时预览。
+// 模板卡编辑页：积木行（卡片可左右并排）+ 积木库 + 常驻实时预览。
 // 数据模型不变：模板 blocks 仍为扁平卡（{id,type,kind,label,url,style,value,x,y}），
-// 后端按 (y,x) 排序渲染；本编辑器统一按列表顺序写回 y = index * 44、x = 0。
+// 后端按 (y,x) 排序渲染；本编辑器按数组顺序写回 y/x（applyOrder）：
+//   同一 y 的连续同类积木 = 同一行（按钮 → QQ ActionRow；text/desc → 一行文本，空格拼接）。
 // 约束与后端 templates_set 一致：视频最多 1 个且只能首/末位；按钮最多 5 个且位于所有积木之后。
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { apiGet, apiPostBody, toast } from '../../composables/store.js'
 import { renderPreview } from '../cards/renderBlocks.js'
 import {
-  KIND_INFO, KIND_ORDER, kindInfo, isVideoKind, isButtonKind, rowInfo,
+  KIND_INFO, KIND_ORDER, kindInfo, isVideoKind, isButtonKind, rowInfo, sameRowCat, isInlineTextKind,
   PALETTE, PALETTE_CATS, normalizeTemplates, normalizeBlock, applyOrder,
   validateBlockLocal, validateTemplate, genBlockId,
 } from '../cards/kindInfo.js'
@@ -269,11 +270,18 @@ function addBlock(p) {
     toast('按钮最多 5 个')
     return
   }
-  // 新积木默认独占一行（y 取唯一值，不误并入相邻按钮行）
+  // 新积木默认独占一行（y 取唯一值）；同类积木（按钮 / 行内文本）自动并入相邻行
   b.y = -1
   const idx = insertionIndex(b)
-  blocks.value.splice(idx, 0, b)
-  applyOrder(blocks.value)
+  const list = blocks.value
+  const prev = list[idx - 1]
+  const next = list[idx]
+  const canJoin = (other) => sameRowCat(other, b)
+    && !(isButtonKind(b.kind) && rowInfo(list, list.indexOf(other)).total >= 5)
+  if (canJoin(prev)) b.y = Number(prev.y)
+  else if (canJoin(next)) b.y = Number(next.y)
+  list.splice(idx, 0, b)
+  applyOrder(list)
   onEdit()
   nextTick(() => {
     const el = document.getElementById('ce-b-' + b.id)
@@ -307,8 +315,12 @@ function duplicateBlock(i) {
   const copy = JSON.parse(JSON.stringify(src))
   copy.id = genBlockId()
   if (isVideoKind(copy.kind)) { toast('视频积木最多 1 个'); return }
-  // 副本独占一行（避免复制按钮后自动并入原按钮行）
-  copy.y = Math.max(-1, ...blocks.value.map(x => Number(x.y) || 0)) + 44
+  // 副本：按钮独占一行；行内文本复制到原块同一行（便于横向拼装）
+  if (isInlineTextKind(copy.kind)) {
+    copy.y = Number(src.y)
+  } else {
+    copy.y = Math.max(-1, ...blocks.value.map(x => Number(x.y) || 0)) + 44
+  }
   let trial
   if (isButtonKind(copy.kind)) {
     trial = [...blocks.value, copy]
@@ -348,38 +360,48 @@ function setNum(b, key, e) {
   onEdit()
 }
 
-// ---- 按钮同行（同一 y = QQ 同一行按钮，最多 5 个）----
-function isJoinedRow(i) {
-  const list = blocks.value
-  const b = list[i]
-  const prev = list[i - 1]
-  return !!b && !!prev && isButtonKind(b.kind) && isButtonKind(prev.kind) && Number(prev.y) === Number(b.y)
+// ---- 卡片同行（同一 y = 同一行：按钮 → QQ 一行多钮，最多 5 个；text/desc → 一行文本，空格拼接）----
+function inMultiRow(i) {
+  return rowInfo(blocks.value, i).total > 1
 }
 function canJoinRow(i) {
   const list = blocks.value
   const b = list[i]
   const prev = list[i - 1]
-  return !!b && !!prev && isButtonKind(b.kind) && isButtonKind(prev.kind)
+  return sameRowCat(prev, b) && !inMultiRow(i)
 }
 function toggleRow(i) {
   const list = blocks.value
   const b = list[i]
-  if (!b || !isButtonKind(b.kind)) return
-  if (isJoinedRow(i)) {
-    // 拆行：当前块及其后同 y 的连续按钮一起移到新行
-    const oldY = Number(b.y)
-    for (let j = i; j < list.length && isButtonKind(list[j].kind) && Number(list[j].y) === oldY; j++) {
-      list[j].y = oldY + 1
-    }
+  if (!b) return
+  if (inMultiRow(i)) {
+    // 拆行：当前块独立成一行
+    b.y = Number(b.y) + 1
   } else {
-    if (!canJoinRow(i)) { toast('上一个积木不是按钮，无法同行'); return }
-    const info = rowInfo(list, i - 1)
-    if (info.total >= 5) { toast('按钮每行最多 5 个'); return }
-    b.y = Number(list[i - 1].y)
+    const prev = list[i - 1]
+    if (!sameRowCat(prev, b)) { toast('上一个积木不是同类，无法同行'); return }
+    if (isButtonKind(b.kind) && rowInfo(list, i - 1).total >= 5) { toast('按钮每行最多 5 个'); return }
+    b.y = Number(prev.y)
   }
   applyOrder(list)
   onEdit()
 }
+
+// 编辑器按行分组展示：同一 y 的连续同类积木渲染为同一行卡片（左右并排）
+const blockRows = computed(() => {
+  const list = blocks.value
+  const rows = []
+  list.forEach((b, i) => {
+    const last = rows[rows.length - 1]
+    if (last && sameRowCat(last.lastB, b) && Number(last.lastB.y) === Number(b.y)) {
+      last.items.push({ b, i })
+      last.lastB = b
+    } else {
+      rows.push({ key: b.id, items: [{ b, i }], lastB: b })
+    }
+  })
+  return rows
+})
 
 // ---- 拖拽排序 ----
 const dragFrom = ref(-1)
@@ -407,13 +429,21 @@ function onDrop(i) {
   const from = dragFrom.value
   onDragEnd()
   if (from < 0 || from === i) return
-  const trial = blocks.value.slice()
+  // 在副本上重排与定行，校验通过后再写回（避免校验失败时污染状态）
+  const trial = blocks.value.map(x => ({ ...x }))
   const moved = trial.splice(from, 1)[0]
   trial.splice(i, 0, moved)
+  // 拖到同类积木旁边 → 自动并入同一行（卡片左右拼装）；否则独占一行
+  const prev = trial[i - 1]
+  const next = trial[i + 1]
+  const rowFull = (idx) => isButtonKind(moved.kind) && rowInfo(trial, idx).total >= 5
+  if (sameRowCat(prev, moved) && !rowFull(i - 1)) moved.y = Number(prev.y)
+  else if (sameRowCat(moved, next) && !rowFull(i + 1)) moved.y = Number(next.y)
+  else moved.y = -1
+  applyOrder(trial)
   const issues = orderOnlyIssues(trial)
   if (issues.length) { toast(issues[0]); return }
   blocks.value.splice(0, blocks.value.length, ...trial)
-  applyOrder(blocks.value)
   onEdit()
 }
 
@@ -541,78 +571,89 @@ onBeforeUnmount(() => {
               还没有积木。从下方「积木库」点击添加，或先添加一个文本积木。
             </div>
             <div
-              v-for="(b, i) in blocks"
-              :key="b.id"
-              :id="'ce-b-' + b.id"
-              class="ce-block"
-              :class="{
-                dragging: dragFrom === i,
-                dragover: dragOver === i,
-                invalid: !!validateBlockLocal(b),
-              }"
-              @dragover.prevent="onDragOver(i)"
-              @dragleave="onDragLeave(i)"
-              @drop.prevent="onDrop(i)"
+              v-for="row in blockRows"
+              :key="row.key"
+              class="ce-row"
+              :class="{ multi: row.items.length > 1 }"
             >
-              <span
-                class="ce-grip"
-                draggable="true"
-                title="拖动排序"
-                @dragstart="onDragStart(i, $event)"
-                @dragend="onDragEnd"
-              >⋮⋮</span>
-              <span class="ce-index">{{ i + 1 }}</span>
-              <span class="ce-kind-badge" :class="'kg-' + kindInfo(b.kind).group">{{ kindInfo(b.kind).label }}</span>
-              <span v-if="isButtonKind(b.kind) && rowInfo(blocks, i).total > 1" class="ce-row-tag" :title="'同一行按钮：QQ 中横向排列（每行最多 5 个）'">同行 {{ rowInfo(blocks, i).pos + 1 }}/{{ rowInfo(blocks, i).total }}</span>
-
-              <div class="ce-fields">
-                <label v-for="f in kindInfo(b.kind).fields" :key="f.key" class="ce-field">
-                  <span class="ce-field-label">{{ f.label }}</span>
-                  <select v-if="f.type === 'select'" v-model="b[f.key]" @change="onEdit">
-                    <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
-                  </select>
-                  <input
-                    v-else-if="f.type === 'number'"
-                    type="number"
-                    min="0"
-                    :value="b[f.key]"
-                    :placeholder="f.ph || ''"
-                    @input="setNum(b, f.key, $event)"
-                  />
-                  <input
-                    v-else
-                    type="text"
-                    v-model="b[f.key]"
-                    :placeholder="f.ph || ''"
-                    @input="onEdit"
-                  />
-                </label>
-                <div v-if="!kindInfo(b.kind).fields.length" class="ce-nofield muted">无内容属性</div>
-                <div v-if="validateBlockLocal(b)" class="ce-block-err">{{ validateBlockLocal(b) }}</div>
-              </div>
-
-              <select
-                class="ce-kind-select"
-                :value="b.kind"
-                title="切换积木类型"
-                @change="changeKind(i, $event.target.value)"
+              <div
+                v-for="({ b, i }) in row.items"
+                :key="b.id"
+                :id="'ce-b-' + b.id"
+                class="ce-block"
+                :class="{
+                  dragging: dragFrom === i,
+                  dragover: dragOver === i,
+                  invalid: !!validateBlockLocal(b),
+                }"
+                @dragover.prevent="onDragOver(i)"
+                @dragleave="onDragLeave(i)"
+                @drop.prevent="onDrop(i)"
               >
-                <option v-for="k in KIND_ORDER" :key="k" :value="k">{{ KIND_INFO[k].label }}</option>
-              </select>
+                <span
+                  class="ce-grip"
+                  draggable="true"
+                  title="拖动排序（拖到同类积木旁边自动并排成一行）"
+                  @dragstart="onDragStart(i, $event)"
+                  @dragend="onDragEnd"
+                >⋮⋮</span>
+                <span class="ce-index">{{ i + 1 }}</span>
+                <span class="ce-kind-badge" :class="'kg-' + kindInfo(b.kind).group">{{ kindInfo(b.kind).label }}</span>
+                <span
+                  v-if="rowInfo(blocks, i).total > 1"
+                  class="ce-row-tag"
+                  :title="isButtonKind(b.kind) ? '同一行按钮：QQ 中横向排列（每行最多 5 个）' : '同一行文本：QQ 中拼成一行（空格分隔）'"
+                >同行 {{ rowInfo(blocks, i).pos + 1 }}/{{ rowInfo(blocks, i).total }}</span>
 
-              <div class="ce-row-actions">
-                <button class="mini ghost" type="button" title="上移" :disabled="i === 0" @click="moveBlock(i, -1)">↑</button>
-                <button class="mini ghost" type="button" title="下移" :disabled="i === blocks.length - 1" @click="moveBlock(i, 1)">↓</button>
-                <button
-                  v-if="isButtonKind(b.kind) && (canJoinRow(i) || isJoinedRow(i))"
-                  class="mini ghost"
-                  :class="{ 'ce-row-on': isJoinedRow(i) }"
-                  type="button"
-                  :title="isJoinedRow(i) ? '拆出为独立一行按钮' : '与上一个按钮放在同一行（QQ 一行多按钮，最多 5 个）'"
-                  @click="toggleRow(i)"
-                >{{ isJoinedRow(i) ? '拆行' : '同行' }}</button>
-                <button class="mini ghost" type="button" title="复制" @click="duplicateBlock(i)">复制</button>
-                <button class="mini danger" type="button" title="删除" @click="removeBlock(i)">删除</button>
+                <div class="ce-fields">
+                  <label v-for="f in kindInfo(b.kind).fields" :key="f.key" class="ce-field">
+                    <span class="ce-field-label">{{ f.label }}</span>
+                    <select v-if="f.type === 'select'" v-model="b[f.key]" @change="onEdit">
+                      <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
+                    </select>
+                    <input
+                      v-else-if="f.type === 'number'"
+                      type="number"
+                      min="0"
+                      :value="b[f.key]"
+                      :placeholder="f.ph || ''"
+                      @input="setNum(b, f.key, $event)"
+                    />
+                    <input
+                      v-else
+                      type="text"
+                      v-model="b[f.key]"
+                      :placeholder="f.ph || ''"
+                      @input="onEdit"
+                    />
+                  </label>
+                  <div v-if="!kindInfo(b.kind).fields.length" class="ce-nofield muted">无内容属性</div>
+                  <div v-if="validateBlockLocal(b)" class="ce-block-err">{{ validateBlockLocal(b) }}</div>
+                </div>
+
+                <select
+                  class="ce-kind-select"
+                  :value="b.kind"
+                  title="切换积木类型"
+                  @change="changeKind(i, $event.target.value)"
+                >
+                  <option v-for="k in KIND_ORDER" :key="k" :value="k">{{ KIND_INFO[k].label }}</option>
+                </select>
+
+                <div class="ce-row-actions">
+                  <button class="mini ghost" type="button" title="上移" :disabled="i === 0" @click="moveBlock(i, -1)">↑</button>
+                  <button class="mini ghost" type="button" title="下移" :disabled="i === blocks.length - 1" @click="moveBlock(i, 1)">↓</button>
+                  <button
+                    v-if="canJoinRow(i) || inMultiRow(i)"
+                    class="mini ghost"
+                    :class="{ 'ce-row-on': inMultiRow(i) }"
+                    type="button"
+                    :title="inMultiRow(i) ? '拆出为独立一行' : '与上一个同类积木并排放在同一行（按钮 → QQ 一行多钮；文本 → QQ 一行拼接）'"
+                    @click="toggleRow(i)"
+                  >{{ inMultiRow(i) ? '拆行' : '同行' }}</button>
+                  <button class="mini ghost" type="button" title="复制" @click="duplicateBlock(i)">复制</button>
+                  <button class="mini danger" type="button" title="删除" @click="removeBlock(i)">删除</button>
+                </div>
               </div>
             </div>
           </div>
@@ -645,7 +686,7 @@ onBeforeUnmount(() => {
                 <span class="ce-palette-type">{{ kindInfo(p.kind).label }}</span>
               </button>
             </div>
-            <div class="ce-palette-hint muted">点击添加到列表末尾（自动遵守视频首/末位、按钮置底最多 5 个的规则）。同一行的多个信息写在同一个文本积木里（QQ 是纯文本流，不支持多列排版）；按钮可用行内「同行」按钮合并到一行（QQ 一行最多 5 个按钮）。</div>
+            <div class="ce-palette-hint muted">点击添加（自动遵守视频首/末位、按钮置底最多 5 个的规则）。同一行的多个卡片左右并排：添加同类积木会自动并入相邻行，也可把卡片拖到另一张卡片旁边，或点行内「同行 / 拆行」。QQ 侧：同一行文本拼成一行（空格分隔），同一行按钮合并为一行按钮（每行最多 5 个）。</div>
           </div>
         </template>
 
@@ -780,23 +821,33 @@ onBeforeUnmount(() => {
 .ce-issues { display: block; }
 .ce-issues ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; }
 
-/* ---- 积木列表 ---- */
+/* ---- 积木列表（按行分组：同一行卡片左右并排） ---- */
 .ce-blocks { padding: 12px; }
 .ce-empty { padding: 26px 0; }
+.ce-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ce-row:last-child { margin-bottom: 0; }
+.ce-row > .ce-block { flex: 1 1 0; min-width: 0; margin-bottom: 0; }
+.ce-row.multi .ce-field { flex: 1 1 100%; }
+.ce-row.multi .ce-kind-badge { min-width: auto; }
+.ce-row.multi .ce-block { padding: 8px 8px 8px 6px; gap: 6px; }
+.ce-row.multi .ce-row-actions { flex: 1 1 auto; justify-content: flex-end; }
 .ce-block {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 8px;
   padding: 10px 10px 10px 8px;
-  margin-bottom: 8px;
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: 12px;
   background: var(--bg-soft);
   transition: border-color .12s, box-shadow .12s, opacity .12s;
 }
-.ce-block:last-child { margin-bottom: 0; }
 .ce-block.dragging { opacity: .45; }
 .ce-block.dragover { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .ce-block.invalid { border-left-color: var(--bad); }
