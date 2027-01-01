@@ -335,29 +335,38 @@ onBeforeUnmount(() => { clearTimeout(saveTimer) })
 </script>
 
 <template>
-  <div class="tpl-layout">
-    <!-- 模板列表 -->
-    <aside class="card">
-      <div class="card-h" style="padding:12px 12px 0">
-        <div class="card-title">模板</div>
-        <button class="btn sm primary" type="button" @click="createTemplate">+ 新建</button>
+  <section class="stack">
+    <div class="page-head">
+      <div>
+        <h1>消息模板</h1>
+        <p>拼出转发到 QQ 的消息长什么样。修改后会自动保存。</p>
       </div>
-      <div class="tpl-list">
-        <button v-for="t in templates" :key="t.id" class="tpl-item" :class="{ on: t.id === selectedId }" type="button" @click="selectedId = t.id">
-          <strong>{{ t.name || '未命名模板' }}</strong>
-          <small>{{ msgTypeLabel(t.msg_type) }} · {{ (t.blocks || []).length }} 个积木</small>
-        </button>
-        <div v-if="!templates.length" class="empty">还没有模板</div>
+      <div class="page-actions">
+        <span class="hint">{{ saveState }}</span>
+        <button class="btn primary" type="button" @click="saveNow">立即保存</button>
       </div>
-    </aside>
+    </div>
 
-    <!-- 编辑区 -->
-    <section class="stack">
-      <template v-if="selectedTemplate">
+    <div class="tpl-layout">
+      <!-- 模板列表 -->
+      <aside class="tpl-side">
+        <div class="tpl-list">
+          <button v-for="t in templates" :key="t.id" class="tpl-item" :class="{ on: t.id === selectedId }" type="button" @click="selectedId = t.id">
+            <strong>{{ t.name || '未命名模板' }}</strong>
+            <small>{{ msgTypeLabel(t.msg_type) }} · {{ (t.blocks || []).length }} 个积木</small>
+            <span class="tpl-dot"></span>
+          </button>
+          <div v-if="!templates.length" class="card empty">还没有模板</div>
+        </div>
+        <button class="btn soft" type="button" @click="createTemplate">+ 新建模板</button>
+      </aside>
+
+      <!-- 编辑区 -->
+      <div v-if="selectedTemplate" class="tpl-editor">
         <div class="card">
           <div class="card-b col">
-            <div class="row wrap">
-              <input v-model="selectedTemplate.name" class="input" style="flex:1;min-width:160px" placeholder="模板名称" @input="onEdit">
+            <div class="tpl-head">
+              <input v-model="selectedTemplate.name" class="input" placeholder="模板名称" @input="onEdit">
               <button class="btn sm danger" type="button" @click="deleteTemplate">删除模板</button>
             </div>
             <div class="row wrap">
@@ -366,10 +375,6 @@ onBeforeUnmount(() => { clearTimeout(saveTimer) })
                   @click="selectedTemplate.msg_type = m.id; onEdit()">{{ m.label }}</button>
               </div>
               <span class="hint">{{ msgTypeHint }}</span>
-            </div>
-            <div class="row between">
-              <span class="hint">修改后自动保存：{{ saveState }}</span>
-              <button class="btn sm" type="button" @click="saveNow">立即保存</button>
             </div>
             <ul v-if="currentIssues.length" class="issues">
               <li v-for="(e, i) in currentIssues" :key="i">{{ e }}</li>
@@ -381,7 +386,7 @@ onBeforeUnmount(() => { clearTimeout(saveTimer) })
         <div class="card">
           <div class="card-h">
             <div class="card-title">消息内容</div>
-            <span class="muted">拖到同类积木旁边可并排成一行</span>
+            <span class="muted small">拖到同类积木旁边可并排成一行</span>
           </div>
           <div class="card-b">
             <div v-for="row in blockRows" :key="row.key" class="block-row">
@@ -396,11 +401,10 @@ onBeforeUnmount(() => { clearTimeout(saveTimer) })
                     @dragstart="onDragStart(i, $event)" @dragend="onDragEnd"
                   >⋮⋮</span>
                   <span class="block-idx">#{{ i + 1 }}</span>
-                  <span class="kind-badge" :class="'kg-' + kindInfo(b.kind).group">{{ kindInfo(b.kind).label }}</span>
-                  <span v-if="rowInfo(blocks, i).total > 1" class="row-tag">同一行 {{ rowInfo(blocks, i).pos + 1 }}/{{ rowInfo(blocks, i).total }}</span>
-                  <select class="select" style="width:auto;padding:3px 6px;font-size:12px" :value="b.kind" title="切换积木类型" @change="changeKind(i, $event.target.value)">
+                  <select class="kind-select" :class="'kg-' + kindInfo(b.kind).group" :value="b.kind" title="切换积木类型" @change="changeKind(i, $event.target.value)">
                     <option v-for="k in KIND_ORDER" :key="k" :value="k">{{ KIND_INFO[k].label }}</option>
                   </select>
+                  <span v-if="rowInfo(blocks, i).total > 1" class="row-tag">同一行 {{ rowInfo(blocks, i).pos + 1 }}/{{ rowInfo(blocks, i).total }}</span>
                   <div class="block-actions">
                     <button class="btn sm ghost" type="button" title="上移" :disabled="i === 0" @click="moveBlock(i, -1)">↑</button>
                     <button class="btn sm ghost" type="button" title="下移" :disabled="i === blocks.length - 1" @click="moveBlock(i, 1)">↓</button>
@@ -421,66 +425,67 @@ onBeforeUnmount(() => { clearTimeout(saveTimer) })
                     <input v-else-if="f.type === 'number'" class="input" type="number" min="0" :value="b[f.key]" :placeholder="f.ph || ''" @input="setNum(b, f.key, $event)">
                     <input v-else class="input" type="text" v-model="b[f.key]" :placeholder="f.ph || ''" @input="onEdit">
                   </label>
-                  <div v-if="!kindInfo(b.kind).fields.length" class="muted">没有可填的内容</div>
+                  <div v-if="!kindInfo(b.kind).fields.length" class="muted small">没有可填的内容</div>
                 </div>
                 <div v-if="validateBlockLocal(b)" class="block-err">{{ validateBlockLocal(b) }}</div>
               </div>
             </div>
             <div v-if="!blocks.length" class="empty">还没有内容。点下面「添加积木」开始拼装。</div>
 
-            <div class="section" style="padding-bottom:0">
-              <div class="section-title">添加积木</div>
-              <div class="row wrap" style="margin-bottom:10px">
+            <div class="palette-wrap">
+              <div class="row between wrap">
+                <div class="card-title">添加积木</div>
                 <div class="seg">
-                  <button type="button" :class="{ on: paletteCat === 'all' }" @click="paletteCat = 'all'">全部</button>
                   <button v-for="c in PALETTE_CATS" :key="c.id" type="button" :class="{ on: paletteCat === c.id }" @click="paletteCat = c.id">{{ c.label }}</button>
                 </div>
               </div>
-              <div class="palette" style="margin-top:0">
+              <div class="palette">
                 <button v-for="p in paletteItems" :key="p.label + p.kind" class="palette-btn" type="button" :disabled="paletteDisabled(p)" @click="addBlock(p)">
                   <strong>{{ p.label }}</strong>
                   <small>{{ kindInfo(p.kind).label }}</small>
                 </button>
               </div>
-              <p class="hint" style="margin:10px 0 0">
+              <p class="hint" style="margin-top:10px">
                 视频只能放在第一或最后；按钮放在最后且最多 5 个。同一行的文字会拼成一行（空格隔开）；同一行的按钮在 QQ 里会横向排成一行（最多 5 个）。
               </p>
             </div>
           </div>
         </div>
-      </template>
-      <div v-else class="card empty">还没有模板，点左上角「+ 新建」创建一个</div>
-    </section>
-
-    <!-- 预览 -->
-    <aside class="card preview-col">
-      <div class="card-h">
-        <div class="card-title">预览</div>
-        <label class="row muted" style="font-size:12.5px">
-          <input v-model="previewSample" type="checkbox">
-          <span>用示例内容</span>
-        </label>
       </div>
-      <div class="preview-wrap">
-        <div class="phone">
-          <div class="phone-head">
-            <span class="avatar" style="width:28px;height:28px;font-size:12px">抖</span>
-            <div>
-              <strong>QQ 收到的样子</strong>
-              <div><small>来自抖音的消息</small></div>
+      <div v-else class="card empty">还没有模板，点左上角「+ 新建模板」创建一个</div>
+
+      <!-- 预览 -->
+      <aside class="preview-col card">
+        <div class="card-h">
+          <div class="card-title">预览</div>
+          <label class="row muted small">
+            <input v-model="previewSample" type="checkbox">
+            <span>用示例内容</span>
+          </label>
+        </div>
+        <div class="preview-wrap">
+          <div class="phone">
+            <div class="phone-head">
+              <span class="avatar qq">Q</span>
+              <span>
+                <strong>QQ 收到的样子</strong>
+                <small>来自抖音的消息</small>
+              </span>
+            </div>
+            <div class="phone-body">
+              <template v-if="previewSegments.length">
+                <template v-for="(seg, i) in previewSegments" :key="i">
+                  <div v-if="seg.type === 'video'" class="bubble video">{{ seg.text }}</div>
+                  <div v-else class="bubble" v-html="seg.html"></div>
+                </template>
+              </template>
+              <div v-else class="muted small" style="padding:24px 8px;text-align:center">添加内容后这里会显示预览</div>
             </div>
           </div>
-          <template v-if="previewSegments.length">
-            <template v-for="(seg, i) in previewSegments" :key="i">
-              <div v-if="seg.type === 'video'" class="bubble video">{{ seg.text }}</div>
-              <div v-else class="bubble" v-html="seg.html"></div>
-            </template>
-          </template>
-          <div v-else class="muted" style="padding:18px;text-align:center">添加内容后这里会显示预览</div>
         </div>
-      </div>
-    </aside>
-  </div>
+      </aside>
+    </div>
+  </section>
 </template>
 
 <style scoped>

@@ -178,7 +178,7 @@ def test_required_code_keys_all_exist() -> None:
 def test_metadata_version_is_semver_151() -> None:
     version = _metadata_version()
     assert SEMVER_RE.match(version), f"version 不是合法 semver: {version!r}"
-    assert version == "1.55.0"
+    assert version == "1.56.0"
 
 
 def test_main_no_hardcoded_old_version() -> None:

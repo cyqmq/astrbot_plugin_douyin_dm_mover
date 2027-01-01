@@ -1,4 +1,4 @@
-import { reactive, computed } from 'vue'
+import { reactive } from 'vue'
 
 // ---- 与 AstrBot 页面桥接 ----
 const V = window.AstrBotPluginView || window.AstrBotPluginPage
@@ -94,14 +94,13 @@ export const ROUTE_TYPES = [['text', '文本'], ['video_card', '视频卡片'], 
 
 // ---- 图标（24x24 线条路径） ----
 export const ICONS = {
-  home: 'M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10',
+  home: 'M3 10.5 12 3l9 7.5M5.5 9.5V21h4.5v-6h4v6h4.5V9.5',
   receiver: 'M12 3v10m0 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 10a7 7 0 0 1 14 0M2 10a10 10 0 0 1 20 0',
   monitor: 'M3 17l5-5 4 4 8-9M15 7h5v5',
   logs: 'M5 5h14v14H5zM8 9h8M8 13h8M8 17h5',
-  routes: 'M5 6h6a3 3 0 0 1 3 3v6a3 3 0 0 0 3 3h2M16 15l3 3-3 3M5 6l3-3M5 6l3 3',
-  cards: 'M4 5h16v14H4zM4 9h16M8 5v14M8 14h8',
-  policy: 'M4 7h16M4 12h16M4 17h9',
-  settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1',
+  routes: 'M5 7h6a3 3 0 0 1 3 3v4a3 3 0 0 0 3 3h2M16 14l3 3-3 3M5 7l3-3M5 7l3 3',
+  cards: 'M4 5h16v14H4zM4 9.5h16M9 5v14M9 14.5h11',
+  settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.2 5.2l2.1 2.1M16.7 16.7l2.1 2.1M18.8 5.2l-2.1 2.1M7.3 16.7l-2.1 2.1',
   friends: 'M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 20v-1.5C2 16 5.3 14.5 8 14.5s6 1.5 6 4V20M16 14.5c2.8 0 6 1.5 6 4V20h-4',
   groups: 'M12 3a9 9 0 1 0 9 9M12 3v9h9M8 13h8M8 17h5',
   refresh: 'M20 11a8 8 0 1 0 2 5M20 4v7h-7',
@@ -112,29 +111,32 @@ export const ICONS = {
   close: 'M6 6l12 12M18 6L6 18',
   bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-4.5-4.5',
-  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6'
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6',
+  plus: 'M12 5v14M5 12h14',
+  edit: 'M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3zM14 7l3 3',
+  target: 'M12 3v3M12 18v3M3 12h3M18 12h3M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z',
+  arrow: 'M5 12h14M13 6l6 6-6 6',
+  user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5'
 }
 
-export const NAV_GROUPS = [
-  { label: '常用', items: [['home', '首页'], ['receiver', '接收状态'], ['monitor', '消息记录'], ['logs', '运行日志']] },
-  { label: '设置', items: [['routes', '转发规则'], ['cards', '消息模板'], ['policy', '限流与过滤'], ['settings', '系统设置']] },
-  { label: '账号数据', items: [['friends', '抖音好友'], ['groups', '抖音群聊']] }
+// ---- 导航（顶栏 / 移动端底部导航共用） ----
+export const NAV = [
+  { key: 'home', label: '首页', short: '首页', icon: 'home' },
+  { key: 'rules', label: '转发规则', short: '规则', icon: 'routes' },
+  { key: 'templates', label: '消息模板', short: '模板', icon: 'cards' },
+  { key: 'records', label: '记录', short: '记录', icon: 'monitor' },
+  { key: 'settings', label: '设置', short: '设置', icon: 'settings' }
 ]
 
 export const TITLES = {
   home: ['首页', '一眼看清搬运状态'],
-  receiver: ['接收状态', '抖音私信是否正常收进来、有没有漏消息'],
-  monitor: ['消息记录', '每条私信搬到了哪里、成功还是失败'],
-  logs: ['运行日志', '插件最近做了什么'],
-  routes: ['转发规则', '谁的什么消息，转发到哪个 QQ 群，用哪套模板'],
-  cards: ['消息模板', '拼出转发到 QQ 的消息长什么样'],
-  policy: ['限流与过滤', '防止刷屏、去重、失败重试、关键词过滤与告警'],
-  settings: ['系统设置', '接收、转发内容与外观'],
-  friends: ['抖音好友', '好友列表与回关'],
-  groups: ['抖音群聊', '群列表与成员']
+  rules: ['转发规则', '谁的消息，转发到哪个 QQ，用哪套模板'],
+  templates: ['消息模板', '拼出转发到 QQ 的消息长什么样'],
+  records: ['记录', '搬运记录、接收状态与运行日志'],
+  settings: ['设置', '账号、外观与转发偏好']
 }
 
-// 配置项的中文说明（只展示必要的项目，其余保留在配置文件里不动）
+// 配置项的中文说明（只展示用户看得懂的项目，其余保留在配置文件里不动）
 export const LABELS = {
   default_target_group: '默认发送目标（没有命中任何规则时发到这里）',
   frontier_recover_enabled: '断线后自动补拉漏掉的消息',
@@ -173,35 +175,17 @@ export const SELECTS = {
 }
 
 export const UMO_KEYS = ['default_target_group', 'alert_target']
-export const JSON_KEYS = []
 export const CHIP_KEYS = ['senders_whitelist', 'senders_blacklist']
 
-export const POLICY_KEYS = ['rate_limit_global_enabled', 'rate_limit_global_max_per_min', 'rate_limit_sender_enabled',
-  'rate_limit_sender_max_per_min', 'dedup_enabled', 'dedup_window_seconds', 'retry_enabled',
-  'retry_interval_seconds', 'retry_max_attempts', 'keyword_filters',
-  'alert_target', 'alert_only_once', 'qq_adapter_id']
-
-export const SETTINGS_KEYS = [
-  'frontier_recover_enabled', 'frontier_recover_conversations', 'frontier_recover_messages',
-  'max_message_length', 'include_link', 'card_enabled', 'max_media_per_batch', 'video_detail_enabled',
-  'markdown_enabled', 'sanitize_body', 'default_target_group', 'senders_whitelist', 'senders_blacklist',
-  'log_level'
-]
-
-export const SETTINGS_GROUPS = [
+export const CONFIG_GROUPS = [
   ['消息接收', ['frontier_recover_enabled', 'frontier_recover_conversations', 'frontier_recover_messages']],
   ['转发内容', ['max_message_length', 'include_link', 'card_enabled', 'max_media_per_batch', 'video_detail_enabled', 'markdown_enabled', 'sanitize_body']],
   ['默认目标与发送者过滤', ['default_target_group', 'senders_whitelist', 'senders_blacklist']],
+  ['发送频率与防护', ['rate_limit_global_enabled', 'rate_limit_global_max_per_min', 'rate_limit_sender_enabled', 'rate_limit_sender_max_per_min', 'dedup_enabled', 'dedup_window_seconds', 'retry_enabled', 'retry_interval_seconds', 'retry_max_attempts', 'keyword_filters']],
+  ['告警与发送通道', ['alert_target', 'alert_only_once', 'qq_adapter_id']],
   ['运行', ['log_level']]
 ]
-
-export const POLICY_GROUPS = [
-  ['发送频率', ['rate_limit_global_enabled', 'rate_limit_global_max_per_min', 'rate_limit_sender_enabled', 'rate_limit_sender_max_per_min']],
-  ['重复消息', ['dedup_enabled', 'dedup_window_seconds']],
-  ['失败重试', ['retry_enabled', 'retry_interval_seconds', 'retry_max_attempts']],
-  ['关键词过滤', ['keyword_filters']],
-  ['告警与发送通道', ['alert_target', 'alert_only_once', 'qq_adapter_id']]
-]
+export const CONFIG_KEYS = CONFIG_GROUPS.flatMap(([, keys]) => keys)
 
 export const ST_MAP = {
   ok: ['ok', '已登录', '正常接收中'],
@@ -284,9 +268,10 @@ export const store = reactive({
   routes: [],
   templateCards: [],
   liveSavedAt: '',
+  rulesTab: 'rules',
+  recordsTab: 'records',
+  recordsFilter: 'all',
   floatLog: { enabled: false, open: false, logs: [], loading: false },
   auto: true,
   autoSec: 5
 })
-
-export const sendersTop = computed(() => store.senders.slice(0, 6))

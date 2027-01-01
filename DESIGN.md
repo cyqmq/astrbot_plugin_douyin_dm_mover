@@ -2,7 +2,7 @@
 
 > 插件名：`astrbot_plugin_douyin_dm_mover`（短标识 `douyin_dm_mover`）
 > 目标平台：AstrBot（QQ 侧：NapCat / 官方 Bot 均可用）
-> 状态：**已实现，维护中；随 1.52.0 同步**
+> 状态：**已实现，维护中；随 1.56.0 同步**
 
 ---
 
@@ -666,35 +666,35 @@ class DouyinForwardPlugin(Star):
 - **Web 构建产物**：`web/`（Vue 3 + Vite；1.55.0 起不再使用 Vue Flow / GridStack）`npm run build` 输出到 `views/status/`
   （`index.html`、`assets/`）。
 
-### 14.4 前端控制台（1.55.0 整体重写）
+### 14.4 前端控制台（1.56.0 第二次重写：5 页信息架构）
 
-- **设计令牌**：`style.css` 定义浅/深色两套 CSS 变量（`--bg/--card/--text/--muted/--border/--ok/--bad/--warn/--accent/--accent-soft`），
-  主题由 `html[data-theme]` 切换并持久化 `localStorage.dyf_theme`（`index.html` 首屏脚本避免闪烁）。
-- **外壳**：`.app` 左侧 `.side` 侧栏（品牌区、分组导航 `NAV_GROUPS`：常用 / 设置 / 账号数据，底部「消息接收」入口与账号按钮 `.user-btn`）
-  + 右侧 `.main`（顶栏 `.topbar`：标题/副标题、登录态与接收态 `.status-chip`、自动刷新开关与间隔、刷新、主题切换）。
-  窄屏（≤768px）侧栏收为顶部横向导航（品牌 logo + 可横向滑动的导航项 + 头像），顶栏动作换行；≤900px 栅格收为单列。
-- **页面**（`components/tabs/`）：
-  - `HomeTab`：状态 Hero + 4 张指标卡（登录账号昵称 / 消息接收 / 转发规则 / 搬运记录）+ 最近搬运 / 最近发私信的人。
-  - `ReceiverTab`：接收状态卡（立即补拉、刷新）、收到私信 / 重复已过滤 / 接收异常 / 断线重连 4 项指标、断线补拉统计、
-    接收设置摘要、最近接收日志。
-  - `MonitorTab`：搬运记录 / 最近私信分段切换、搜索、只看失败、清空记录。
-  - `LogsTab`：级别分段筛选（全部 / 普通 / 警告 / 错误 / 调试）、搜索、刷新、复制、清空。
-  - `RoutesTab`：「转发规则 / 来源 / 目标」三标签表单（不再使用 Vue Flow 拓扑图）；保留 `scheduleLiveSave()` 自动保存、
-    来源/好友/群聊下拉与目标卡同步逻辑；目标显示经 `umoText` 转为「NapCat（QQ） 群 123」。
-  - `CardsTab`：左模板列表 + 中积木编辑（同类积木同行/拆开、拖拽排序、校验、分类积木库含占位符与「信息行」预设）
-    + 右 QQ 实时预览；元数据与校验在 `components/cards/kindInfo.js`，预览渲染在 `components/cards/renderBlocks.js`
+- **设计令牌**：`style.css` 定义浅/深色两套 CSS 变量（`--bg/--surface/--surface-2/--surface-3/--text/--text-2/--text-3/--border/--border-strong/--ok/--bad/--warn/--accent/--accent-soft/--qq/--qq-soft/--ink/--ink-fg`），
+  墨色主按钮 + 抖音红/QQ 蓝点缀，圆角 20px、软阴影；主题由 `html[data-theme]` 切换并持久化 `localStorage.dyf_theme`。
+- **外壳**：`.shell` 吸顶 `.topbar`（品牌 `.brand` + 5 个胶囊 `.nav-btn`（`NAV`：首页 / 转发规则 / 消息模板 / 记录 / 设置）+
+  右侧 `.live-pill` 接收状态胶囊（点击跳到记录-接收状态）、主题按钮、`.avatar-btn` 账号按钮）+ `.page` 主体；
+  ≤768px 顶栏导航隐藏，改为底部固定 `.bottom-nav`（5 项，`short` 文案）。断点：1120 / 960 / 768 / 520。
+- **页面**（`components/tabs/`，每个顶级页面是一个组件，子页面用 `.subtabs` + store 里的 `rulesTab`/`recordsTab`/`recordsFilter`）：
+  - `HomeTab`：渐变 Hero（已登录/未登录两套文案与动作）+ 3 节点「搬运流水线」`.pipeline`（抖音账号 → 转发规则 → QQ 目标，CSS 流动点）+
+    失败提示条 + 4 格 `.stat-row` + 最近搬运 / 最近发私信的人。
+  - `RulesTab`：子标签「转发规则 / QQ 目标 / 抖音好友 / 抖音群聊」。规则列表为句意化 `.rule-card`，编辑在右侧 `.drawer`
+    （名称、谁的私信、限定群聊、消息类型、目标+模板卡、规则模板卡序列）；保留 `scheduleLiveSave()` 自动保存、目标卡 `updateTarget/deleteTarget/routesUsing`
+    同步规则引用、删除规则重映射 `templateCards.routeIndex`；好友支持回关与导入网页登录状态，群聊可展开成员。
+  - `TemplatesTab`：三栏 `.tpl-layout`（`.tpl-side` 模板列表 / `.tpl-editor` 积木编辑 / `.preview-col` 手机预览）；类型切换为彩色 `.kind-select`，
+    同类卡片同行/拆开、拖拽并排、校验、600ms 防抖保存；元数据与校验在 `components/cards/kindInfo.js`，预览渲染在 `components/cards/renderBlocks.js`
     （1.52.0 线性积木编辑、1.53.0 按钮同行、1.54.0 卡片左右并排 + 后端 `_merge_inline_rows` 延续）。
-  - `FriendsTab`、`GroupsTab`：卡片网格 + 搜索 + 刷新；好友支持回关与导入网页登录状态。
-  - `PolicyTab`：限流与过滤分组配置，直接渲染 `ConfigField`，底部保存条（脏检查徽章 + 保存）。
-  - `SettingsTab`：外观与显示（主题、浮动日志、高级目标卡）+ 消息接收 / 转发内容 / 默认目标与发送者过滤 / 运行；
-    只展示用户可见配置，工程类键（`gateway_mode`、`login_backend`、`mfa_mode`、`device_id`、`self_uid`、Cookie 等）保留在 schema 中但不渲染。
+  - `RecordsTab`：子标签「搬运记录 / 最近私信 / 接收状态 / 运行日志」。搬运记录带 全部/成功/失败 计数 `.seg` 筛选与搜索、清空；
+    接收状态含 `.receiver-banner`（立即补拉）、4 格指标、断线补拉、接收设置、最近接收日志；运行日志带级别筛选、搜索、复制、清空。
+  - `SettingsTab`：账号卡（查看账号 / 重新加载插件 / 退出登录）+ 外观与显示（主题 `.theme-pick`、浮动日志、高级目标卡）+ `CONFIG_GROUPS` 分组配置
+    （消息接收 / 转发内容 / 默认目标与发送者过滤 / 限流与过滤 / 运行）+ `.savebar` 底部保存条（脏检查）；工程类键
+    （`gateway_mode`、`login_backend`、`mfa_mode`、`device_id`、`self_uid`、Cookie 等）保留在 schema 中但不渲染。
 - **配置表单**：`ConfigField` 按 `SELECTS` / `UMO_KEYS` / `CHIP_KEYS` 与值类型渲染下拉 / 开关 / 数字 / 会话选择 / 名单 chips / 文本框。
 - **登录弹窗**：`LoginModal` 已登录显示「已登录」勾选与昵称（`GET profile`），不再常驻短信验证码框；
   仅当 `store.mfaWaiting`（`status.mfa_waiting`）为真时显示验证码输入，并显示掩码手机号 `mfa_mobile`。
-- **状态与动作**：`composables/store.js`（全局单例 store、主题、图标、导航、通俗文案映射 `ST_MAP`/`RECEIVER_STATES`/`LABELS`/`SELECTS`/`SETTINGS_GROUPS`/`POLICY_GROUPS`/`umoText`）、
+- **状态与动作**：`composables/store.js`（全局单例 store、主题、图标 `ICONS`、导航 `NAV`/`TITLES`、通俗文案映射 `ST_MAP`/`RECEIVER_STATES`/`LABELS`/`SELECTS`/`CONFIG_GROUPS`/`CONFIG_KEYS`/`umoText`）、
   `actions.js`（`refreshStatus` 同步 `receiver`/`recovery`/`mfaWaiting`/`mfaMobile`、`loadProfile`、`triggerRecovery`、`saveConfig` 返回结果、`scheduleLiveSave`）、`bootstrap.js`。
 - **依赖清理**：`@vue-flow/*`、`gridstack`、`vue-draggable-plus` 不再被引用（保留在 `package.json`，构建不打包）；
-  旧组件 `Sidebar/MobileNav/flow/grid/blocks/cards/test/CardsTestTab/ConfigTab/OverviewTab` 与 `useBlocks/useMediaQuery` 已删除。
+  旧组件 `Sidebar/MobileNav/flow/grid/blocks/cards/test/CardsTestTab/ConfigTab/OverviewTab` 与 `useBlocks/useMediaQuery` 已删除；
+  1.56.0 又删除 `ReceiverTab/MonitorTab/LogsTab/RoutesTab/CardsTab/FriendsTab/GroupsTab/PolicyTab`。
 - **后端配合**：`CodeWaiter.waiting/mobile`、`Gateway.mfa_waiting/mfa_mobile`，`GET status` 新增 `mfa_waiting`、`mfa_mobile`。
 
 ---

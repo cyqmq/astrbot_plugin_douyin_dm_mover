@@ -1,7 +1,7 @@
 <script setup>
 import { computed } from 'vue'
 import { store, apiGet, apiPost, apiPostBody, toast, ST_MAP, RECEIVER_STATES, ICONS } from '../composables/store.js'
-import { refreshAll, loadProfile } from '../composables/actions.js'
+import { refreshAll } from '../composables/actions.js'
 
 const isLoggedIn = computed(() => store.authState === 'ok')
 const title = computed(() => isLoggedIn.value ? '账号与连接' : '扫码登录')
@@ -11,6 +11,7 @@ const accountName = computed(() => {
   if (!isLoggedIn.value) return '—'
   return store.profile.nickname || '已登录'
 })
+const pillCls = computed(() => ({ ok: 'pill-ok', bad: 'pill-bad', warn: 'pill-warn' }[authSt.value[0]] || ''))
 
 async function refreshQr() {
   const d = await apiGet('qrcode')
@@ -50,8 +51,8 @@ async function onMfa() {
       </button>
 
       <div class="login-head">
-        <span class="badge" :class="'badge-' + (authSt[0] === 'ok' ? 'ok' : (authSt[0] === 'bad' ? 'bad' : 'warn'))">
-          <span class="dot" :class="'dot-' + authSt[0]" style="margin-right:6px"></span>{{ authSt[1] }}
+        <span class="pill pill-lg" :class="pillCls">
+          <span class="dot" :class="'dot-' + authSt[0]"></span>{{ authSt[1] }}
         </span>
         <h2>{{ title }}</h2>
         <p>{{ isLoggedIn ? '账号已登录，私信会自动搬运到 QQ' : '用抖音 App 扫一扫登录' }}</p>
