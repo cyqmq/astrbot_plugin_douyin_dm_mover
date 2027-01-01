@@ -2,7 +2,9 @@
 // 与后端 dyf_core/model.py FLAT_KIND_INFO 保持同源：
 //   type = 粗分类（约束/配色），kind = 细类型（内容语义与属性）
 //   block = { id, type, kind, label?, url?, style?, value?, x, y }（无 data 字段）
-// 后端按扁平卡的 (y, x) 排序，线性编辑器统一按数组顺序重写为 y = index * ROW_H、x = 0。
+// 后端按扁平卡的 (y, x) 排序；线性编辑器按数组顺序重写 y/x（assignOrder）：
+//   - 普通积木独占一行：y = row * ROW_H、x = 0
+//   - 同一行的连续按钮：y 相同、x 递增（0,1,2…）→ 后端合并为一行 ActionRow（每行最多 5 个）
 
 export const ROW_H = 44
 
@@ -140,6 +142,8 @@ export const PALETTE = [
   { id: 'p_desc', kind: 'desc', cat: 'placeholder', label: '卡片描述', defaults: { label: '{desc}' } },
   { id: 'p_link', kind: 'link', cat: 'placeholder', label: '视频链接', defaults: { label: '{link}', url: '{link}' } },
   { id: 'p_img', kind: 'image_url', cat: 'placeholder', label: '封面图', defaults: { url: '{image_url}' } },
+  // 行内多元素：QQ 消息是纯文本流，同一行的多个信息写在同一个文本积木里（不支持多列排版）
+  { id: 'p_inline', kind: 'text', cat: 'placeholder', label: '信息行（来源·昵称·时间）', defaults: { label: '{source} · {peer_name} · {time}' } },
 ]
 
 let _seq = 0
@@ -169,11 +173,36 @@ export function normalizeBlock(b, idx = 0) {
   } else if (info.fields.some(f => f.key === 'label') && out.label == null) {
     out.label = ''
   }
-  // 线性编辑器不保留几何布局字段，仅保留顺序（y/x）
+  // 线性编辑器不保留几何布局字段，仅保留顺序（y/x）；
+  // 连续按钮同 y 表示同一行（QQ 一行多按钮），由 assignOrder 归一化
   delete out.width_cells
   out.x = 0
-  out.y = idx * ROW_H
+  const y = Number(out.y)
+  out.y = Number.isFinite(y) ? y : idx * ROW_H
   return out
+}
+
+// 顺序归一化：把数组顺序写回 y/x，保留「连续按钮同 y = 同一行」的分组。
+//   - 普通积木独占一行：y = row * ROW_H, x = 0
+//   - 同一行的连续按钮：y 相同，x 递增（0,1,2…），与后端 _button_ys / _button_groups 语义一致
+export function assignOrder(blocks) {
+  const list = Array.isArray(blocks) ? blocks : []
+  const origY = list.map(b => Number(b && b.y) || 0)
+  let row = 0
+  let col = 0
+  list.forEach((b, i) => {
+    if (!b) return
+    if (i > 0) {
+      const prev = list[i - 1]
+      const sameRow = isButtonKind(b.kind) && prev && isButtonKind(prev.kind) && origY[i] === origY[i - 1]
+      if (sameRow) col += 1
+      else { row += 1; col = 0 }
+    }
+    b.y = row * ROW_H
+    b.x = col
+    delete b.width_cells
+  })
+  return list
 }
 
 // 模板 blocks 归一化：按旧 (y, x) 顺序展开成线性顺序
@@ -189,7 +218,7 @@ export function normalizeBlocks(blocks) {
     if (ax !== cx) return ax - cx
     return a.i - c.i
   })
-  return withIdx.map(({ b }, i) => normalizeBlock(b, i))
+  return assignOrder(withIdx.map(({ b }, i) => normalizeBlock(b, i)))
 }
 
 export function normalizeTemplates(list) {
@@ -204,14 +233,21 @@ export function normalizeTemplates(list) {
   }))
 }
 
-// 重写顺序字段：y = index * ROW_H, x = 0（写回后端前必须调用，保证渲染顺序一致）
+// 重写顺序字段（写回后端前必须调用，保证渲染顺序一致；保留按钮同行分组）
 export function applyOrder(blocks) {
-  ;(blocks || []).forEach((b, i) => {
-    b.x = 0
-    b.y = i * ROW_H
-    delete b.width_cells
-  })
-  return blocks
+  return assignOrder(blocks)
+}
+
+// 返回第 i 块所在的按钮行信息：{ pos, total }（仅按钮且行内 >1 时 total>1）
+export function rowInfo(blocks, i) {
+  const list = Array.isArray(blocks) ? blocks : []
+  const b = list[i]
+  if (!b || !isButtonKind(b.kind)) return { pos: 0, total: 1 }
+  let start = i
+  while (start > 0 && isButtonKind(list[start - 1].kind) && Number(list[start - 1].y) === Number(b.y)) start -= 1
+  let end = i
+  while (end < list.length - 1 && isButtonKind(list[end + 1].kind) && Number(list[end + 1].y) === Number(b.y)) end += 1
+  return { pos: i - start, total: end - start + 1 }
 }
 
 // 单个积木校验（与后端 validate_block 扁平卡分支一致）
@@ -252,6 +288,20 @@ export function validateOrder(blocks) {
       issues.push('按钮必须位于所有其他积木之后')
     }
   }
+  // 同一行（连续按钮同 y）最多 5 个（QQ 官方上限；后端 templates_set 同校验）
+  let rowCount = 0
+  let prevY = null
+  list.forEach((b) => {
+    if (b && isButtonKind(b.kind)) {
+      const y = Number(b.y)
+      rowCount = (prevY !== null && y === prevY) ? rowCount + 1 : 1
+      prevY = y
+      if (rowCount > 5) issues.push('按钮每行最多 5 个')
+    } else {
+      rowCount = 0
+      prevY = null
+    }
+  })
   return issues
 }
 

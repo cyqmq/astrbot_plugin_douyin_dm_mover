@@ -7,7 +7,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { apiGet, apiPostBody, toast } from '../../composables/store.js'
 import { renderPreview } from '../cards/renderBlocks.js'
 import {
-  KIND_INFO, KIND_ORDER, kindInfo, isVideoKind, isButtonKind,
+  KIND_INFO, KIND_ORDER, kindInfo, isVideoKind, isButtonKind, rowInfo,
   PALETTE, PALETTE_CATS, normalizeTemplates, normalizeBlock, applyOrder,
   validateBlockLocal, validateTemplate, genBlockId,
 } from '../cards/kindInfo.js'
@@ -67,6 +67,20 @@ function orderOnlyIssues(list) {
     const first = btns[0]
     if (list.slice(first).some(b => !isButtonKind(b.kind))) out.push('按钮必须位于所有其他积木之后')
   }
+  // 同一行（连续按钮同 y）最多 5 个（QQ 官方上限）
+  let rowCount = 0
+  let prevY = null
+  list.forEach((b) => {
+    if (b && isButtonKind(b.kind)) {
+      const y = Number(b.y)
+      rowCount = (prevY !== null && y === prevY) ? rowCount + 1 : 1
+      prevY = y
+      if (rowCount > 5) out.push('按钮每行最多 5 个')
+    } else {
+      rowCount = 0
+      prevY = null
+    }
+  })
   return out
 }
 
@@ -255,6 +269,8 @@ function addBlock(p) {
     toast('按钮最多 5 个')
     return
   }
+  // 新积木默认独占一行（y 取唯一值，不误并入相邻按钮行）
+  b.y = -1
   const idx = insertionIndex(b)
   blocks.value.splice(idx, 0, b)
   applyOrder(blocks.value)
@@ -291,6 +307,8 @@ function duplicateBlock(i) {
   const copy = JSON.parse(JSON.stringify(src))
   copy.id = genBlockId()
   if (isVideoKind(copy.kind)) { toast('视频积木最多 1 个'); return }
+  // 副本独占一行（避免复制按钮后自动并入原按钮行）
+  copy.y = Math.max(-1, ...blocks.value.map(x => Number(x.y) || 0)) + 44
   let trial
   if (isButtonKind(copy.kind)) {
     trial = [...blocks.value, copy]
@@ -327,6 +345,39 @@ function changeKind(i, kind) {
 
 function setNum(b, key, e) {
   b[key] = Number(e.target.value) || 0
+  onEdit()
+}
+
+// ---- 按钮同行（同一 y = QQ 同一行按钮，最多 5 个）----
+function isJoinedRow(i) {
+  const list = blocks.value
+  const b = list[i]
+  const prev = list[i - 1]
+  return !!b && !!prev && isButtonKind(b.kind) && isButtonKind(prev.kind) && Number(prev.y) === Number(b.y)
+}
+function canJoinRow(i) {
+  const list = blocks.value
+  const b = list[i]
+  const prev = list[i - 1]
+  return !!b && !!prev && isButtonKind(b.kind) && isButtonKind(prev.kind)
+}
+function toggleRow(i) {
+  const list = blocks.value
+  const b = list[i]
+  if (!b || !isButtonKind(b.kind)) return
+  if (isJoinedRow(i)) {
+    // 拆行：当前块及其后同 y 的连续按钮一起移到新行
+    const oldY = Number(b.y)
+    for (let j = i; j < list.length && isButtonKind(list[j].kind) && Number(list[j].y) === oldY; j++) {
+      list[j].y = oldY + 1
+    }
+  } else {
+    if (!canJoinRow(i)) { toast('上一个积木不是按钮，无法同行'); return }
+    const info = rowInfo(list, i - 1)
+    if (info.total >= 5) { toast('按钮每行最多 5 个'); return }
+    b.y = Number(list[i - 1].y)
+  }
+  applyOrder(list)
   onEdit()
 }
 
@@ -512,6 +563,7 @@ onBeforeUnmount(() => {
               >⋮⋮</span>
               <span class="ce-index">{{ i + 1 }}</span>
               <span class="ce-kind-badge" :class="'kg-' + kindInfo(b.kind).group">{{ kindInfo(b.kind).label }}</span>
+              <span v-if="isButtonKind(b.kind) && rowInfo(blocks, i).total > 1" class="ce-row-tag" :title="'同一行按钮：QQ 中横向排列（每行最多 5 个）'">同行 {{ rowInfo(blocks, i).pos + 1 }}/{{ rowInfo(blocks, i).total }}</span>
 
               <div class="ce-fields">
                 <label v-for="f in kindInfo(b.kind).fields" :key="f.key" class="ce-field">
@@ -551,6 +603,14 @@ onBeforeUnmount(() => {
               <div class="ce-row-actions">
                 <button class="mini ghost" type="button" title="上移" :disabled="i === 0" @click="moveBlock(i, -1)">↑</button>
                 <button class="mini ghost" type="button" title="下移" :disabled="i === blocks.length - 1" @click="moveBlock(i, 1)">↓</button>
+                <button
+                  v-if="isButtonKind(b.kind) && (canJoinRow(i) || isJoinedRow(i))"
+                  class="mini ghost"
+                  :class="{ 'ce-row-on': isJoinedRow(i) }"
+                  type="button"
+                  :title="isJoinedRow(i) ? '拆出为独立一行按钮' : '与上一个按钮放在同一行（QQ 一行多按钮，最多 5 个）'"
+                  @click="toggleRow(i)"
+                >{{ isJoinedRow(i) ? '拆行' : '同行' }}</button>
                 <button class="mini ghost" type="button" title="复制" @click="duplicateBlock(i)">复制</button>
                 <button class="mini danger" type="button" title="删除" @click="removeBlock(i)">删除</button>
               </div>
@@ -585,7 +645,7 @@ onBeforeUnmount(() => {
                 <span class="ce-palette-type">{{ kindInfo(p.kind).label }}</span>
               </button>
             </div>
-            <div class="ce-palette-hint muted">点击添加到列表末尾（自动遵守视频首/末位、按钮置底最多 5 个的规则）</div>
+            <div class="ce-palette-hint muted">点击添加到列表末尾（自动遵守视频首/末位、按钮置底最多 5 个的规则）。同一行的多个信息写在同一个文本积木里（QQ 是纯文本流，不支持多列排版）；按钮可用行内「同行」按钮合并到一行（QQ 一行最多 5 个按钮）。</div>
           </div>
         </template>
 
@@ -786,6 +846,19 @@ onBeforeUnmount(() => {
 .ce-kind-badge.kg-media { color: #8b5cf6; background: rgba(139, 92, 246, .12); border-color: rgba(139, 92, 246, .3); }
 .ce-kind-badge.kg-button { color: #d97706; background: rgba(245, 158, 11, .12); border-color: rgba(245, 158, 11, .3); }
 .ce-kind-badge.kg-decor { color: var(--muted); background: var(--card); border-color: var(--border); }
+.ce-row-tag {
+  flex: none;
+  margin-top: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #d97706;
+  background: rgba(245, 158, 11, .12);
+  border: 1px solid rgba(245, 158, 11, .3);
+  white-space: nowrap;
+}
+.ce-row-actions button.ce-row-on { color: #d97706; border-color: rgba(245, 158, 11, .5); background: rgba(245, 158, 11, .12); }
 
 .ce-fields { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: flex-end; }
 .ce-field { flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -894,6 +967,9 @@ onBeforeUnmount(() => {
 .ce-chat-bubble :deep(a.btn--default) { background: #6b7280; }
 .ce-chat-bubble :deep(a.btn--success) { background: #16a34a; }
 .ce-chat-bubble :deep(a.btn--danger) { background: #dc2626; }
+/* 同一行按钮：横向等宽排列（对齐 QQ ActionRow 一行多钮） */
+.ce-chat-bubble :deep(.btn-row) { display: flex; gap: 6px; margin: 6px 0; }
+.ce-chat-bubble :deep(.btn-row a.btn) { flex: 1 1 0; min-width: 0; margin: 0; padding: 8px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .ce-no-tpl { padding: 48px 16px; }
 

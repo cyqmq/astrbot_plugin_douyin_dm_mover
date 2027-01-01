@@ -144,11 +144,28 @@ export function mdToHtml(s) {
   return h
 }
 
+const isBtnKind = (b) => !!b && !b.data && (b.kind === 'button' || b.kind === 'link')
+
 // 完整预览：blocks → 内容 → 占位符 → HTML
+// 连续按钮同 y（同一行）→ 合并为 .btn-row 横向排列，对齐后端 _button_groups 的 ActionRow 行为
 export function renderPreview(blocks, ctx = {}) {
-  const content = renderBlocks(blocks, ctx)
-  const filled = fillPlaceholders(content, ctx)
-  return mdToHtml(filled)
+  const list = Array.isArray(blocks) ? blocks : []
+  const rows = []
+  list.forEach((b) => {
+    const btn = isBtnKind(b)
+    const y = Number(b && b.y)
+    const last = rows[rows.length - 1]
+    if (btn && last && last.btn && last.y === y) last.items.push(b)
+    else rows.push({ btn, y, items: [b] })
+  })
+  return rows.map((r) => {
+    const html = r.items
+      .map((b) => mdToHtml(fillPlaceholders(renderSingleBlock(b, ctx, true), ctx)))
+      .filter(Boolean)
+      .join(r.btn ? '' : '<br><br>')
+    if (!html) return ''
+    return r.btn && r.items.length > 1 ? `<div class="btn-row">${html}</div>` : html
+  }).filter(Boolean).join('<br><br>')
 }
 
 // 单块 → 预览 HTML，与 renderPreview 中单块走同一条 fillPlaceholders → mdToHtml
