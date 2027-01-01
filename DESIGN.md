@@ -2,19 +2,20 @@
 
 > 插件名：`astrbot_plugin_douyin_dm_mover`（短标识 `douyin_dm_mover`）
 > 目标平台：AstrBot（QQ 侧：NapCat / 官方 Bot 均可用）
-> 状态：已评审，按本设计实现
+> 状态：**已实现，维护中；随 1.50.0 同步**
 
 ---
 
 ## 0. 设计目标与非目标
 
 ### 目标
-- 抖音账号（个人号，WebSocket/Protobuf 非官方接入）收到的私信，自动转发到指定 QQ 群。
-- 不同**来源平台**、不同**消息类型**可路由到**不同目标群**，且每类消息可独立开关。
+- 抖音账号（个人号，WebSocket/Protobuf 非官方接入）收到的私信（单聊 + 群聊来源），自动转发到指定 QQ 群。
+- 不同**来源平台**、不同**消息类型**、不同**会话/发送者**可路由到**不同目标群**，每类消息可独立开关。
 - 后续新增平台 / 调整转发规则 / 替换协议实现时，**核心转发逻辑零改动**。
 - 登录态失效**主动告警**（不静默重连）；`self_uid` 可配置或自动获取并缓存；协议变更可**局部替换**。
+- 可靠性：失败落盘重试（保留投递配方与尝试次数）、去重窗口、限流与媒体分批、全失败才告警；可排障（日志环/记录/告警）。
 
-### 非目标（本次不实现）
+### 非目标
 - 不回抖音私信（只收不答）。
 - 不做抖音主动发送、不模拟客户端行为。
 - 不做 QQ → 抖音 反向转发。
@@ -28,86 +29,103 @@
 - 接入文件：`dy_apis/douyin_recv_msg.py`
 - WebSocket 端点：`wss://frontier-im.douyin.com/ws/v2`，`Sec-WebSocket-Protocol: binary, base64, pbbp2`
 - 协议：Protobuf 帧 `PushFrame` → `Response` → `body.new_message_notify.message`（`MessageBody`）
-- `MessageBody` 字段（`Response_pb2.py`）：`conversation_id`(str)、`conversation_type`(int)、`server_message_id`(int)、`index_in_conversation`(int)、`conversation_short_id`(int)、`message_type`(int)、`sender`(int, 发送者 uid)、`content`(str, JSON)
-- `content` 是 **JSON 字符串，需二次 `json.loads`**（`douyin_recv_msg.py:59`）
-- `auth.uid` 即 Bot 自身 uid，由 `DouyinAPI.get_my_uid()` 写入（`builder/auth.py:1415`）
-- `start()` 是**阻塞循环**（`websocket-client.run_forever`），断线指数退避重连（1s 起、上限 30s）
+- `MessageBody` 字段：`conversation_id`(str)、`conversation_type`(int)、`server_message_id`(int)、
+  `index_in_conversation`(int)、`conversation_short_id`(int)、`message_type`(int)、`sender`(int)、`content`(str, JSON)
+- `content` 是 **JSON 字符串，需二次 `json.loads`**
+- `auth.uid` 即 Bot 自身 uid；`start()` 是**阻塞循环**（`websocket-client.run_forever`），断线指数退避重连
 - 认证：`DouyinAuth.perepare_auth(cookies_str, web_protect_str, keys_str)`，`auth.cookie["sessionid"]` 作为 token
 
-### 1.2 消息类型映射（`douyin_recv_msg.py` + `douyin_im_media.py`）
+### 1.2 消息类型映射（`dyf_gateway/douyin/converter.py`）
 
-| `msg_type` | 含义 | 关键字段 |
-|---|---|---|
-| `7` | 文本 | `content["text"]` |
-| `8` | **分享视频卡片** | `content["itemId"]`（含 `uid`/`sec_uid`/`name`/`title`/`share_id`） |
-| `27` | 图片 | `content["resource_url"]["origin_url_list"][0]` |
-| `5` | 表情包 | `content["url"]["url_list"][0]` |
-| `17` | 语音 | `content["resource_url"]["url_list"][0]` |
-| `50001` | 对方已读 | 跳过 |
+| `msg_type` | 含义 | 归一化 `MessageType` | 关键字段 / 行为 |
+|---|---|---|---|
+| `7` | 文本 | `text` | `content["text"]` |
+| `8` | 分享视频卡片 | `video_card` | `content["itemId"]`，标题取 `content_title`/`title`/`desc`，封面 `cover_url`/`coverUrl`；`text` 拼标题 + 链接 |
+| `27` | 图片 | `image` | `content["resource_url"]["origin_url_list"]`（回退 `url_list`） |
+| `77` / `110` | 图集分享 / 新版作品分享 | `image`（`card` 含 `share_item_id`） | 无 `share_item_id` 时落 `other`（dump 待分类，不空转发） |
+| `5` | 表情包 | `emoji` | `content["url"]["url_list"][0]` |
+| `17` | 语音 | `voice` | `content["resource_url"]["url_list"][0]` |
+| `50001` / `50002` | 对方已读 / 消息更新扩展 | 跳过（`None`） | 非独立媒体 |
+| 其他 | 未知 | `other` | 有 `content.text` 则带出，否则空 |
+
+会话判定（`peer.py`）：`conversation_type = 2` 为**群聊**（`group_id` = 纯数字 `conversation_id`，
+`peer_id` = 发送者 `sender`）；否则为单聊（`peer_id = resolve_peer(conversation_id, self_uid)`，
+解析失败时用非自身的 `sender` 兜底）。`is_outgoing = (sender == self_uid)`。
+`sender_id` 为发送者 uid，`sender_sec_uid` 为发送者 sec_uid，`peer_name` 按 `content.name/nick_name` →
+昵称查询 → `peer_id` 回退。
 
 ### 1.3 AstrBot 主动发消息（来源：AstrBot v4 源码）
 
-- `unified_msg_origin = f"{platform_id}:{message_type.value}:{session_id}"`
-  - 验证：`MessageSession.__str__`（`astrbot/core/platform/message_session.py:19`）
-  - `MessageSession.from_str` 按 `":"` 分三段（`:25-27`）
-  - `MessageType.GROUP_MESSAGE = "GroupMessage"`（`message_type.py:5`）
-- `platform_id` 是**适配器实例 id**（`adapter.config["id"]`，WebUI 创建实例时生成），非固定 `aiocqhttp`/`qq_official`
+- `unified_msg_origin = f"{platform_id}:{message_type.value}:{session_id}"`（`MessageSession.from_str` 按 `:` 分三段）
+- `platform_id` 是**适配器实例 id**（非固定 `aiocqhttp`/`qq_official`）
 - 主动发送：`await context.send_message(origin, chain)`
-- 结论：QQ 群 origin = `f"{adapter_instance_id}:GroupMessage:{group_id}"`，可完全脱离事件、按群号推送
+- 结论：QQ 群 origin = `f"{adapter_instance_id}:GroupMessage:{group_id}"`，可完全脱离事件、按群号推送；
+  `qq_official` 仅群聊目标（私聊主动消息受限），`markdown_enabled` 仅对 `qq_official` 生效。
 
 ---
 
-## 2. 包结构（分层对齐 turnrig 成熟模式）
+## 2. 包结构（当前实际目录）
 
 ```
 astrbot_plugin_douyin_dm_mover/
-├── main.py                    # Star 插件入口（装配与生命周期）
-├── metadata.yaml
-├── config.py                  # AstrBotConfig 定义
-├── core/                      # ★ 核心：与平台/协议完全无关
-│   ├── model.py               #   InboundMessage / GatewayEvent / AuthState / MessageType
-│   ├── listener.py            #   MessageListener：消费 InboundMessage 流，全局门，喂给 ForwardManager
-│   ├── forward_manager.py     #   ForwardManager：编排——去重/限流→路由→构建→发送→失败重试
-│   ├── rules.py               #   Rule 抽象基类 + 内置规则（对齐 sowing Rule）
-│   ├── router.py              #   RouteResolver：路由表匹配
-│   ├── message_builder.py     #   MessageBuilder：InboundMessage → MessageChain / OneBot 节点
-│   ├── message_sender.py      #   MessageSender：实际发送（context.send_message / call_action）
-│   ├── cache_manager.py       #   CacheManager：去重窗口 + 失败发送缓存（持久化 data/）
-│   ├── retry_manager.py       #   RetryManager：周期重试失败消息
-│   ├── ratelimit.py           #   RateLimiter（全局 + 按发送者，信号量 + 间隔）
-│   └── alert.py               #   AlertService：登录态失效/网关异常 → 告警
-├── gateway/                   # ★ 接入层边界：Gateway 接口（可整体替换）
-│   ├── __init__.py            #   build_gateway(config) 工厂
-│   ├── base.py                #   MessageGateway 抽象接口
-│   ├── douyin/
-│   │   ├── gateway.py         #   DouyinGateway（InProcess 默认 / Subprocess 可选）
-│   │   ├── self_uid.py        #   SelfIdentityResolver（自动获取 + 缓存）
-│   │   ├── peer.py            #   resolve_peer(conversation_id, self_uid)
-│   │   ├── converter.py       #   Douyin 原始帧 → InboundMessage（类型白名单映射）
-│   │   ├── detector.py        #   AuthFailureDetector（关闭码/关键字/看门狗）
-│   │   └── vendored/          #   ★ DouYin_Spider 适配子集（唯一耦合点，可独立更新）
-│   │       ├── recv.py        #     包装 douyin_recv_msg（线程/子进程驱动）
-│   │       └── ...            #     pb2 / builder / 必要 utils
-│   └── other/                 #   未来新平台 gateway
-└── data/                      # 运行时数据（self_uid 缓存、去重状态、失败缓存），勿存插件目录
+├── main.py                      # Star 插件入口：装配、生命周期、/dyf 命令、版本读取
+├── metadata.yaml                # 插件元数据（version 为唯一版本来源）
+├── requirements.txt             # 运行依赖
+├── _conf_schema.json            # 配置 schema（AstrBot 配置页/Web 配置台）
+├── dyf_config.py                # 常量与默认值（DEFAULT_DATA_DIR / DEFAULT_SOURCES）
+├── dyf_core/                    # ★ 核心：与抖音协议无关
+│   ├── model.py                 #   InboundMessage / GatewayEvent / AuthState / MessageType / DeliveryReport / 积木校验
+│   ├── listener.py              #   MessageListener：consume_messages / consume_events
+│   ├── forward_manager.py       #   ForwardManager：流水线编排（准入/去重/限流/路由/投递/记账/告警）
+│   ├── rules.py                 #   BaseRule + MessageTypeRule / KeywordFilterRule / ComposeRule
+│   ├── router.py                #   Route / RouteResolver / _migrate_tgt_cards
+│   ├── message_builder.py       #   MessageBuilder：build_chain / build_template_chains / render_blocks
+│   ├── message_sender.py        #   MessageSender：normalize_target / send / send_raw_text / is_qq_official_group_target
+│   ├── cache_manager.py         #   CacheManager：去重窗口 + 失败缓存（原子写盘、attempts/payload）
+│   ├── retry_manager.py         #   RetryManager：周期重试（按 payload 配方重建、attempts 持久化）
+│   ├── ratelimit.py             #   RateLimiter（全局 + 按会话滑动 60s 窗口）
+│   ├── alert.py                 #   AlertService：告警/登录事件推送到 alert_target
+│   ├── tracker.py               #   RecentStore：最近发送者与搬运记录（内存态）
+│   ├── card.py                  #   render_card_safe：Pillow 信息卡片图渲染
+│   ├── dashboard.py             #   DashboardApi façade（导入路径与 Web API 路由不变）
+│   ├── dashboard_parts/         #   helpers 纯函数 + Core/Config/Templates/Account/Targets 领域 mixin
+│   └── logs.py                  #   LogRing：环形日志（logging.Handler，JSONL 持久化）
+├── dyf_gateway/                 # ★ 接入层边界
+│   ├── __init__.py              #   build_gateway(config, config_obj) 工厂
+│   ├── base.py                  #   MessageGateway 抽象接口
+│   ├── subprocess_gateway.py    #   SubprocessGateway（子进程隔离）
+│   └── douyin/
+│       ├── gateway.py           #   DouyinGateway（inprocess；登录/登出/导入/资料/好友/群/富化）
+│       ├── worker.py            #   子进程 worker 入口
+│       ├── converter.py         #   原始帧 → InboundMessage（类型白名单映射）
+│       ├── peer.py              #   resolve_conv / resolve_peer / is_outgoing
+│       ├── self_uid.py          #   SelfIdentityResolver（配置 → 自动获取 → 缓存）
+│       ├── device.py            #   device_id 解析与缓存
+│       ├── detector.py          #   AuthFailureDetector（关闭码/关键字/静默看门狗）
+│       ├── video.py             #   aweme/detail 富化与视频信息规范化
+│       ├── user.py / follow.py / group.py   # 资料、好友、群列表
+│       ├── login/               #   登录实现：flow/session/mfa/waiter/loader/www_login/alemonjs_py*
+│       └── vendored/            #   ★ DouYin_Spider 适配子集（唯一协议耦合点）
+├── web/                         # 前端源码（Vue 3 + Vite + Vue Flow + GridStack）
+├── views/status/                # 前端构建产物（index.html + assets/）
+└── tests/                       # pytest：helpers 桩 + conftest + 用例
 ```
 
-**边界原则**：`core/` 只依赖 `gateway/base.py` 接口与 `core/model.py`；`gateway/` 只产出模型、不回依赖 `core/forward_manager`；`vendored/` 是唯一耦合 DouYin_Spider 的目录。协议更新只替换 `vendored/`（+必要时 `converter.py`），`core/` 与 QQ 发送逻辑零改动。
+**边界原则**：`dyf_core/` 只依赖 `dyf_gateway/base.py` 接口与 `dyf_core/model.py`；`dyf_gateway/` 只产出模型与事件，
+不回依赖 `ForwardManager`；`vendored/` 是唯一耦合 DouYin_Spider 的目录。协议更新只替换 `vendored/`（+ 必要时
+`converter.py`），`dyf_core/` 与 QQ 发送逻辑零改动。
 
-> 分层职责（对应参考插件）：
-> - **MessageListener**（turnrig `message_listener.py`）——消费来源消息，做来源/类型开关、自我消息丢弃，喂给 ForwardManager。
-> - **ForwardManager**（turnrig `forward_manager.py`）——编排：去重 → 限流 → 路由匹配 → 构建 → 发送 → 失败缓存/重试。
-> - **MessageBuilder**（turnrig `message_builder.py`）——InboundMessage → MessageChain / OneBot 转发节点。
-> - **MessageSender**（turnrig `message_sender.py`、discord_qq_bridge）——`context.send_message(f"{adapter}:GroupMessage:{gid}", chain)` 或 `call_action("send_group_msg", ...)`。
-> - **CacheManager / RetryManager**（turnrig `cache_manager.py`/`retry_manager.py`）——去重窗口、失败缓存、周期重试。
-> - **Rule 基类**（sowing `core/evaluation/rules.py`）——`Rule.evaluate(msg) -> bool`，具体规则独立封装。
+> **已废弃（历史）**：旧设计的 `core/`、`gateway/`、`config.py` 目录/文件已分别演进为 `dyf_core/`、`dyf_gateway/`、
+> `dyf_config.py`；`core/listener.py` 保留为 `dyf_core/listener.py`。旧文档中的 `formatter.*`、`dedup.key`、
+> `rate_limit.global/per_sender` 嵌套配置已扁平化为 §6.1 的字段。路由级 `template_card` 仅作为迁移源保留，
+> 转发链路统一读取连接级 `tgt_cards` + `template_cards`。
 
 ---
 
 ## 3. 核心数据模型（平台中立）
 
 ```python
-# core/model.py
+# dyf_core/model.py
 class MessageType(str, Enum):
     TEXT = "text"; IMAGE = "image"; VIDEO_CARD = "video_card"
     EMOJI = "emoji"; VOICE = "voice"; OTHER = "other"
@@ -118,51 +136,75 @@ class AuthState(Enum):
 @dataclass
 class InboundMessage:
     source_platform: str      # "douyin"
-    message_id: str           # server_message_id（去重键）
-    conversation_id: str      # "0:{type}:{uidA}:{uidB}"
-    peer_id: str | None       # resolve_peer 结果；None=未能判定
+    message_id: str           # server_message_id
+    conversation_id: str      # "0:{type}:{uidA}:{uidB}"（群聊为纯数字会话 id）
+    peer_id: str | None       # 单聊=对端 uid；群聊=发送者 uid；None=未能判定
     peer_name: str            # 昵称
     type: MessageType
-    text: str                 # 文本；视频卡片拼接标题+链接
-    media_urls: list[str]
-    card: dict | None         # 视频卡片 payload（itemId/title/uid...）
-    timestamp: int
-    is_outgoing: bool         # sender==self_uid → True，丢弃
-    raw: dict                 # 原始解码 content
+    text: str                 # 文本；视频卡拼接标题+链接
+    media_urls: list[str] = []
+    video_url: str = ""       # 视频直链（去水印，详情拉取后填充）
+    card: dict | None = None  # 视频/图集卡片 payload（itemId/share_item_id/title/...）
+    timestamp: int = 0
+    is_outgoing: bool = False # sender==self_uid → True，丢弃
+    raw: dict = {}
+    conversation_type: int = 1  # 1=单聊 c2c，2=群聊 group
+    group_id: str | None = None  # 群聊时=群 ID
+    sender_id: str | None = None # 发送者 uid（群聊时=群成员）
+    sender_sec_uid: str | None = None  # 发送者 sec_uid
 
 @dataclass
 class GatewayEvent:
-    kind: str                 # "auth_failure"|"disconnect"|"reconnect"|"error"|"started"
+    kind: str                 # started|message|auth_failure|disconnect|reconnect|error|stopped|qr|mfa|login_started|login_ok|logout
     detail: str = ""
 ```
+
+`InboundMessage.to_dict()` / `from_dict()` 用于失败缓存序列化（枚举转字符串再还原）。
+
+**`DeliveryReport`**（`ForwardManager.handle` 返回值）：描述一次 `handle` 的处理结果，供日志、测试与上层观察：
+
+| 字段 | 含义 |
+|---|---|
+| `dropped_reason: str \| None` | 在流水线某阶段被丢弃时的显式原因（`outgoing` / `source_disabled` / `type_disabled` / `peer_unknown` / `keyword_filter` / `sender_blacklist` / `sender_whitelist` / `deduped` / `rate_limited` / `no_route`）；正常投递为 `None` |
+| `ok_count` | 成功投递的消息链条数 |
+| `fail_count` | 失败投递的消息链条数 |
+| `fail_errors` | 失败原因摘要列表（`target: error`） |
+| `targets` | 本次命中的目标列表及投递结果 |
 
 ---
 
 ## 4. Gateway 抽象
 
 ```python
-# gateway/base.py
+# dyf_gateway/base.py
 class MessageGateway(ABC):
     @abstractmethod
-    async def start(self): ...                                   # 启动 worker（线程/子进程）
+    async def start(self) -> None: ...                          # 启动 worker（线程/子进程）
     @abstractmethod
-    def stream(self) -> AsyncIterator[InboundMessage]: ...       # 归一化消息流
+    def stream(self) -> AsyncIterator[InboundMessage]: ...      # 归一化消息流
     @abstractmethod
-    def events(self) -> AsyncIterator[GatewayEvent]: ...         # 状态/告警事件流
+    def events(self) -> AsyncIterator[GatewayEvent]: ...        # 状态/告警事件流
     @abstractmethod
-    async def stop(self): ...
+    async def stop(self) -> None: ...
     @property
     def auth_state(self) -> AuthState: ...
+
+    async def set_self_uid(self, uid: int | None) -> None: ...  # 可选，默认 no-op
 ```
+
+**可选能力**（`DouyinGateway` 与 `SubprocessGateway` 均实现，调用方按需使用）：
+`login(timeout)`、`logout()`、`import_login(cookie_str, ticket)`、`trigger_mfa_send()`、`submit_mfa_code(code)`、
+`login_in_progress()`、`last_qr_content()`、`set_self_uid(uid)`、`fetch_groups()`、`enrich_video(msg)`，
+以及 `self_uid` 属性（供 `/dyf status` 与配置台读取）。
 
 ### 4.1 两种运行模式（同一接口，可配置切换）
 
 | 模式 | 实现 | 优势 | 场景 |
 |---|---|---|---|
-| `inprocess`（默认） | `Douyin_Spider.start()` 在**独立 daemon 线程**执行；解码后经 `loop.call_soon_threadsafe` 放入 `asyncio.Queue` | 简单、低开销 | 常规使用 |
-| `subprocess` | `asyncio.create_subprocess_exec` 拉起 worker，worker 逐行输出 JSON（`{"kind":..., "data":...}`），父进程用 `StreamReader` 解析；worker 崩溃→退避重启 | 进程级硬隔离，崩溃/内存泄漏不拖垮 AstrBot；更新 `vendored/` 重启 worker 即可 | 强隔离 / 协议高风险期 |
+| `inprocess`（默认） | 接收端在**独立 daemon 线程**执行；解码后经 `loop.call_soon_threadsafe` 放入 `asyncio.Queue` | 简单、低开销 | 常规使用 |
+| `subprocess` | `asyncio.create_subprocess_exec` 拉起 `worker`，逐行 JSON（`{"kind":..., "data":...}`）；父进程用 `StreamReader` 解析；worker 崩溃→退避重启；登录/登出/MFA/self_uid 等经父进程桥接下发 | 进程级硬隔离，崩溃/内存泄漏不拖垮 AstrBot；更新 `vendored/` 重启 worker 即可 | 强隔离 / 协议高风险期 |
 
-> 因为 `Douyin_Spider.start()` 是**阻塞循环**，不能直接跑在 asyncio 事件循环里，故线程/子进程二选一是必须的。
+> 因为接收端是**阻塞循环**，不能直接跑在 asyncio 事件循环里，故线程/子进程二选一是必须的。
 
 ---
 
@@ -170,12 +212,19 @@ class MessageGateway(ABC):
 
 ### 5.1 登录态失效处理（主动告警，不静默重连）
 
-`AuthFailureDetector` 检测链：
-1. **关闭码/错误判定**（主）：`on_close(code, msg)` / `on_error(e)` 命中配置特征 → `EXPIRED`。默认特征：关闭码 `4010/4011/4012`，或错误文本含 `session`/`token`/`unauthorized`/`auth`。可配置 `auth_failure_close_codes` + `auth_failure_keywords`。
-2. **静默看门狗**（辅）：连上后 `auth_watchdog_minutes`（默认 30）无任何帧 → 发 `error` 事件并主动重连一次；重连后仍无帧 → 升级 `EXPIRED`。
-3. **行为差异**：`EXPIRED` 时**禁止自动重连**（`auto_reconnect=False`），避免静默循环；`OK` 时按原退避重连。
+`AuthFailureDetector`（`dyf_gateway/douyin/detector.py`）检测链：
+1. **关闭码/错误判定**（主）：`check_close(code, msg)` / `check_error(e)` 命中配置特征 → `EXPIRED`。
+   默认关闭码 `4010/4011/4012`，默认错误关键字 `session,token,unauthorized,auth,login`；
+   可配置 `auth_failure_close_codes` + `auth_failure_keywords`（逗号分隔字符串）。
+2. **静默看门狗**（辅）：`auth_watchdog_minutes`（默认 30，`<=0` 关闭）内无任何帧 → 发 `error` 事件并主动重连；
+   持续无帧则升级 `EXPIRED`（`check_silence(last_frame_ts)`）。
+3. **行为差异**：`EXPIRED` 时**禁止自动重连**，避免静默循环；`OK` 时按退避重连。
 
-**告警**：`AlertService` 订阅 `events()` 的 `auth_failure` → ① `logger.error`；② `context.send_message` 推送 `alert_target`（管理员 QQ 群/私聊 origin）；③ 更新 `auth_state` 供 `/dyf status` 查询。`alert_only_once`（默认 true）防刷屏。
+**告警**：`AlertService` 订阅 `events()`：
+- `auth_failure` → `logger` + 推送 `alert_target`（`alert_only_once` 默认 true 防刷屏），并更新 `auth_state` 供 `/dyf status` 查询；
+- `qr` → 推送二维码图片（失败退化为链接）；`mfa` → 推送二次验证提示；`login_started` / `login_ok` / `logout` → 推送登录状态；
+- `error` → 网关异常告警；
+- `notify(text)` 通用业务提示（如全部转发失败）；`alert_target` 为空时仅记录日志。
 
 ### 5.2 self_uid 获取（判定对端的关键）
 
@@ -183,142 +232,264 @@ class MessageGateway(ABC):
 
 `SelfIdentityResolver` 三级来源（优先级高→低）：
 1. 配置显式 `self_uid`；
-2. 登录后自动获取：`DouyinAuth.uid`（`get_my_uid()`）；
-3. `data/self_uid.json` 缓存（自动获取成功后写盘）。
+2. 登录后自动获取（登录结果 `uid`）；
+3. `data/plugin_data/douyin_dm_mover/self_uid.json` 缓存（自动获取成功后写盘）。
 
-`resolve_peer(conversation_id, self_uid)`：
-- 正则 `^0:\d+:(\d+):(\d+)$` → 取 `≠ self_uid` 的；两者均等于 self_uid → 返回 `None`。
-- self_uid 未解析 → `peer_id=None`；按配置 `require_peer`（默认 false）决定丢弃或照常转发并标 `unknown`。
-- `is_outgoing = (sender == self_uid)`，命中则丢弃。
+`resolve_peer(conversation_id, self_uid)`：正则取 `≠ self_uid` 的 uid；两者均等于 self_uid → `None`。
+`self_uid` 未解析 → `peer_id=None`；按 `require_peer`（默认 false）决定丢弃（`peer_unknown`）或照常转发。
+`is_outgoing = (sender == self_uid)` → 流水线第一阶段丢弃。
 
 ### 5.3 协议变更风险（局部替换）
 
 - `vendored/` 是唯一耦合 DouYin_Spider 的目录；`converter.py` 做 Douyin `msg_type` → 自有 `MessageType` 的**白名单映射**。
 - `gateway_mode="subprocess"` 提供进程级隔离；更新 `vendored/` 重启 worker 即可。
-- 依赖策略（D4）：**内嵌 `vendored/` 必要子集**（`douyin_recv_msg`、`Live_pb2`、`Response_pb2`、`builder/`、必要 utils），自包含、版本固定；不引整仓 pip 依赖。
+- `login_backend` 可切换登录实现：`alemonjs`（默认，纯 Python 移植）/ `alemonjs_www`（www 扫码产票）/
+  `douyin_spider`（旧 vendored 链路），登录故障可局部回退。
+- 依赖策略：**内嵌 `vendored/` 必要子集**，自包含、版本固定；不引整仓 pip 依赖。
 
 ---
 
 ## 6. 规则与路由（不同来源/类型分群 + 可开关）
 
-### 6.1 配置模型（`AstrBotConfig`）
+### 6.1 配置字段（`_conf_schema.json` 为准的唯一契约）
 
-```yaml
-forward:
-  enabled: true
-  sources:                     # 来源维度
-    douyin:
-      enabled: true
-      types:                   # 类型维度：都要但可开关
-        text: true
-        image: true
-        video_card: true
-        emoji: false
-        voice: false
-        other: true
-  routes:                      # 路由表：按序匹配，支持多命中
-    - name: video-to-group-a
-      match:
-        types: [video_card]          # 空=全部
-        senders_include: []          # 空=不限
-        senders_exclude: []
-      target: qq:group:111111
-    - name: text-image-to-group-b
-      match:
-        types: [text, image, other]
-      target: qq:group:222222
-  dedup:
-    enabled: true
-    window_seconds: 300
-    key: message_id                  # message_id | content_hash
-  rate_limit:
-    global: {enabled: true, max_per_min: 30}
-    per_sender: {enabled: true, max_per_min: 10}
-  formatter:
-    header: "[抖音] {peer_name} · {time}"
-    include_link: true
-  auth:
-    alert_target: ""                 # 管理员 QQ 群/私聊 origin
-    alert_only_once: true
-    auth_failure_close_codes: [4010, 4011, 4012]
-    auth_failure_keywords: [session, token, unauthorized, auth]
-    auth_watchdog_minutes: 30
-  self_uid: ""                       # 可选，显式指定（最高优先级）
-  gateway_mode: inprocess            # inprocess | subprocess
+配置为扁平键（AstrBot 配置页 / Web 配置台读写），核心字段示例（JSON 形态）：
+
+```jsonc
+{
+  // 登录与接入
+  "douyin_cookies": "",                 // 必须含 sessionid
+  "self_uid": "",
+  "device_id": "",
+  "gateway_mode": "inprocess",          // inprocess | subprocess
+  "login_backend": "alemonjs",          // alemonjs | alemonjs_www | douyin_spider
+  "mfa_mode": "auto_sms",               // auto_sms | manual_command | alert_wait
+  "login_timeout": 300,
+  "login_mfa_timeout": 300,
+  "auth_watchdog_minutes": 30,
+  "auth_failure_close_codes": "4010,4011,4012",
+  "auth_failure_keywords": "session,token,unauthorized,auth,login",
+  "alert_target": "",                   // 管理员 QQ 群/私聊 origin；留空仅日志
+  "alert_only_once": true,
+
+  // 来源与类型开关
+  "sources": {
+    "douyin": {
+      "enabled": true,
+      "types": {"text": true, "image": true, "video_card": true, "emoji": false, "voice": false, "other": true}
+    }
+  },
+
+  // 路由（按序全量匹配，可多命中）
+  "routes": [
+    {
+      "name": "视频卡→A群+B群",
+      "match": {"types": ["video_card"], "groups_include": ["900001"]},
+      "targets": ["qq:group:123456", "aiocqhttp:GroupMessage:654321"],
+      "tgt_cards": {"qq:group:123456": "tcard1"}   // 目标→模板卡实体 id；缺项=该目标直连
+    },
+    {
+      "name": "好友文本/图片→B群",
+      "match": {"types": ["text", "image"], "senders_include": ["2001"]},
+      "target": "aiocqhttp:GroupMessage:654321"       // 兼容单选；targets 优先
+    }
+  ],
+  "default_target_group": "",           // 路由未命中时的兜底（支持 UMO / 简写 / 纯群号）
+  "template_cards": [                   // 连接级模板卡实体
+    {"id": "tcard1", "enabled": true, "templates": ["模板A", "模板B"]}
+  ],
+
+  // 准入策略
+  "require_peer": false,
+  "keyword_filters": "",                // 逗号分隔关键词，命中正文即丢弃
+  "senders_blacklist": "",              // 逗号分隔 uid；命中 sender_id 或 peer_id 即丢弃
+  "senders_whitelist": "",              // 逗号分隔 uid；非空时仅放行名单内
+  "dedup_enabled": true,
+  "dedup_window_seconds": 300,
+  "rate_limit_global_enabled": true,
+  "rate_limit_global_max_per_min": 30,
+  "rate_limit_sender_enabled": true,
+  "rate_limit_sender_max_per_min": 10,
+
+  // 构建与投递
+  "qq_adapter_id": "aiocqhttp",
+  "markdown_enabled": true,             // 仅对 qq_official 生效
+  "max_message_length": 1000,
+  "include_link": true,
+  "sanitize_body": true,
+  "card_enabled": true,
+  "max_media_per_batch": 9,             // 0=不分批
+  "video_detail_enabled": true,
+  "templates": [],                      // {id,name,blocks,for_media,msg_type,layout}
+  "template_version": 2,
+  "header_template": "[转发] {source} {peer_name} · {time}",  // legacy：迁移至 templates[0]
+
+  // 重试与观测
+  "retry_enabled": true,
+  "retry_interval_seconds": 1800,
+  "retry_max_attempts": 5,
+  "log_level": "INFO",
+  "float_log_enabled": false,
+  "draft": ""
+}
 ```
+
+> `sources` 缺省时 `main.py` 使用 `DEFAULT_SOURCES`；类型开关在无 `sources` 配置时回退到顶层 `types_<type>` 键。
+> 模板结构 `template_version=0/1` 时由 `ForwardManager._migrate_templates` 迁移到 v2（`content` → `text` 积木）。
 
 ### 6.2 规则接口
 
 ```python
-# core/rules.py
-class ForwardRule(ABC):            # 全局门：来源/类型开关等
-    def applies(self, msg: InboundMessage) -> bool: ...
+# dyf_core/rules.py
+class BaseRule(ABC):
+    def evaluate(self, msg: InboundMessage) -> bool: ...   # False = 丢弃
 
-class RouteRule(ABC):              # 路由表匹配
-    def match(self, msg: InboundMessage) -> TargetRef | None: ...
+class MessageTypeRule(BaseRule): ...      # 类型开关
+class KeywordFilterRule(BaseRule): ...    # 正文命中关键词 → False（不区分大小写，空列表不过滤）
+class ComposeRule(BaseRule): ...          # AND 组合
 ```
 
-### 6.3 ForwardManager 流程（对齐 turnrig）
+### 6.3 路由匹配语义（`RouteResolver.resolve` / `Route.matches`）
 
-`ForwardManager.handle(msg)`：
-`is_outgoing? → 丢弃` → `来源 enabled? → 丢弃` → `类型开关? → 丢弃` → `CacheManager 去重` → `RateLimiter` → `路由表匹配（多命中）` → `MessageBuilder 构建链/节点` → `MessageSender 发送` → 成功则清去重、失败则入失败缓存（RetryManager 周期重试）→ 记日志/投递结果。
+- 路由先按 `types` 过滤（空 = 全部类型）。
+- **单聊**（`conversation_type != 2`）：按 `peer_id` 匹配 `senders_include`（为空 = 全部单聊）；
+  只配了 `groups_include` 的路由不匹配单聊。
+- **群聊**（`conversation_type == 2`）：`groups_include` 非空时按 `group_id` 匹配；否则 `senders_include`
+  非空时按发送者（`peer_id`）匹配；`groups_include` 与 `senders_include` 都空 → 匹配全部群聊。
+- 按序全量匹配（可多命中）：每条命中路由产出其全部 `targets`（`targets` 优先，回退 `target`）；未命中回退
+  `default_target_group`（无路由上下文，无模板卡替换）；仍无目标 → `no_route` 丢弃。
+- `tgt_cards`：`{目标字符串: 模板卡实体 id}`，值不在 `template_cards` 中则忽略该映射（该目标直连）。
+  旧路由级 `template_card` 由 `_migrate_tgt_cards` 幂等迁移为实体并写入全部目标的 `tgt_cards`。
 
-**ForwardManager 只面向 `InboundMessage` 与 MessageSender 接口**，与平台/协议完全解耦。
+### 6.4 ForwardManager 流水线与 DeliveryReport
 
-**去重与失败缓存（对齐 turnrig CacheManager）**：
-- 去重键：`server_message_id` 或 `content_hash`，窗口内命中则跳过；
-- 发送中的并发防重：`in_flight` 集合 + `batch_hash`（md5 摘要）；
-- 失败发送入 `data/failed_sends.json`，RetryManager 每 30–60 分钟重试，成功后清除。
+`ForwardManager.handle(msg) -> DeliveryReport` 按以下顺序执行，任一阶段丢弃都返回带 `dropped_reason` 的报告，
+不再静默 `return`：
 
-**限流（对齐 turnrig）**：全局 + 按发送者，`asyncio.Semaphore` 控制并发 + 条间 `sleep` 间隔，避免触发 QQ 风控。
+1. **准入判定**：`outgoing`（自发）→ `source_disabled`（`sources.<platform>.enabled=false`）→
+   `type_disabled`（类型开关关闭）→ `peer_unknown`（`require_peer=true` 且 `peer_id=None`）→
+   `keyword_filter`（正文命中关键词）→ `sender_blacklist`（`sender_id` 或 `peer_id` 在黑名单）→
+   `sender_whitelist`（白名单非空且 `sender_id`/`peer_id` 均不在名单）。
+2. **去重**：`dedup_enabled` 时以去重键查窗口，命中 → `deduped`（去重通过后才记录发送者，避免同一作品两帧重复计入明细）。
+3. **限流**：全局窗口 + 按会话（`group_id or peer_id`）窗口，超限 → `rate_limited`。
+4. **路由**：解析 `[(route, target)]`，空 → `no_route`。
+5. **构建/投递**：渲染卡片图（`card_enabled` 且为视频卡/图集，`asyncio.to_thread`）；逐目标：
+   - `qq_official` 私聊目标跳过（告警日志）；
+   - `_in_flight` 防同目标并发；
+   - 命中连接级模板卡（`route.tgt_cards[target]` → 实体 `enabled` 且模板非空）→ 按模板逐条渲染发送；
+   - 否则按 `max_media_per_batch` 分批构建 `build_chain(msg, card_image if is_first else None, media_slice, with_text=is_first)`：
+     正文/卡片图/标题只进首批；某条链发送失败即 `break` 停止该目标后续批次；
+   - 每目标记一条 `tracker` 搬运记录（合并分批结果）。
+6. **记账/重试/告警**：失败链入 `failed_sends.json`（含投递配方 payload）；全部目标全部链失败（`ok_count == 0 and fail_count`）
+   才 `alert.notify` 告警；部分成功仅 info 日志。
+
+**限流**（`ratelimit.py`）：滑动 60s 窗口；全局 + 按 `group_id/peer_id`；发送者窗口超过 100 个且距上次清理 >60s 时
+惰性回收静默窗口，防内存增长。
+
+**去重键优先级**（`forward_manager._dedup_key`）：
+1. 视频卡：`video:{itemId}`（`card.itemId` / `item_id`；同作品两帧去重）；
+2. 图集：`album:{share_item_id}`（`card.share_item_id`）；
+3. 图片：`img:{urls hash}`（`media_urls` 排序后 md5）；
+4. `message_id`（`server_message_id`）；
+5. 会话聚合 hash：`md5(source_platform:conv:type:text)`，群聊 `conv=group_id`、单聊 `conv=peer_id`。
+
+### 6.5 失败重试：投递配方与尝试次数
+
+- **失败缓存** `data/plugin_data/douyin_dm_mover/failed_sends.json`：条目 `{target, msg, ts, attempts, payload}`；
+  列表上限 500 条；`_save_failed` 采用 `tmp + os.replace` **原子写盘**，失败/损坏记录 `logger.warning`（不再静默吞异常）。
+- **投递配方 payload**（失败时由转发编排按实际发送内容生成，重试端按配方重建，保留模板卡替换、卡片图重渲染与媒体分批语义）：
+
+```json
+{
+  "version": 1,
+  "items": [
+    {
+      "kind": "template",
+      "tpl": {"id": "t1", "name": "模板A", "blocks": [{"type": "text", "data": {"text": "{title}"}}], "msg_type": "markdown"},
+      "skip": 0
+    },
+    {
+      "kind": "default",
+      "card_image": true,
+      "media": ["https://.../a.jpg", "https://.../b.jpg"],
+      "with_text": true,
+      "skip": 0
+    }
+  ]
+}
+```
+
+  - `kind="template"`：`tpl` 为模板快照（`build_template_chains` 渲染）；`kind="default"`：`card_image`（是否重渲染卡片图）、
+    `media`（该批媒体 URL 列表）、`with_text`（是否带头部+正文，仅首批为 true）。
+  - `skip`：该条目内已成功发送的链条数偏移，重试从下一条未成功的链开始（已成功的链不重发）。
+  - 旧条目无 `payload`（`None`）时回退 `build_chain(msg)` 整体重建。
+- **attempts 持久化**：每条失败缓存带 `attempts`，每次重试失败由 `CacheManager.increment_attempts` 递增并落盘；
+  `RetryManager` 达到 `retry_max_attempts` 时移除条目并告警日志（`重试超限丢弃`）。重启后尝试次数不清零。
+- `RetryManager.run()` 按 `retry_interval_seconds`（最小 60 秒）循环调用 `retry_failed()`；`retry_enabled=false` 不启动。
 
 ---
 
-## 7. MessageSender（QQ 群主动推送，已在参考源码验证）
+## 7. MessageSender（QQ 群主动推送）
 
 ```python
-# core/message_sender.py
+# dyf_core/message_sender.py
 class MessageSender:
-    async def deliver_to_group(self, group_id: str, chain: MessageChain) -> bool:
-        # 已验证模式（discord_qq_bridge / turnrig 同款）：
-        origin = f"{self.qq_adapter_id}:GroupMessage:{group_id}"
-        await self.context.send_message(origin, chain)   # 或 OneBot: client.call_action("send_group_msg", group_id=..., message=...)
-        return True
+    def build_origin(self, group_id: str) -> str:
+        return f"{self.qq_adapter_id}:GroupMessage:{group_id}"
+
+    def normalize_target(self, target: str) -> tuple[str, str | None]: ...
+    async def send(self, target: str, chain: MessageChain) -> tuple[bool, str]: ...
+    async def send_raw_text(self, target: str, text: str) -> tuple[bool, str]: ...
 ```
 
-**`QQOriginResolver`（已从 AstrBot 源码验证）**：
-- 默认 `qq_adapter_id = "aiocqhttp"`（可配置；`unified_msg_origin` 第一段是适配器实例 id，`MessageSession.from_str` 按 `":"` 三段解析）；
-- 构造 `f"{adapter_id}:GroupMessage:{group_id}"` → `context.send_message`；
-- 失败 `logger.warning` 并跳过（不中断后续消息），且入失败缓存由 RetryManager 重试。
+**`normalize_target` 三种写法**：
+1. 完整 origin：`aiocqhttp:GroupMessage:123456` → 原样；
+2. 简写：`qq:group:123456` → `f"{qq_adapter_id}:GroupMessage:123456"`；
+3. 纯群号：`123456` → `f"{qq_adapter_id}:GroupMessage:123456"`；
+   其他形态原样作为 origin。
 
-**输出兼容处理（对齐 discord_qq_bridge / qzone 模式）**：
-- `[转发]` 前缀 + 头部模板：`formatter.header` 形如 `[转发] 抖音 {peer_name} · {time}`；
-- QQ 不支持 markdown：剥 `**`/`` ` ``/`~~`、Discord mention 转 `@用户`（抖音侧无 mention，但保留统一净化）；
-- 消息长度截断：`max_message_length`（默认 1000，QQ 单条上限内）；
-- 多目标：循环 `target_groups`，逐目标发送，单目标失败不影响其他。
+**markdown 行为**：`origin` 以 `qq_official:` 开头且 `markdown_enabled=true` 时调用 `chain.use_markdown(True)`
+（官方 adapter 将 plain_text 作为 Markdown 载荷 `msg_type=2` 发送；带媒体链时 adapter 自动构造 `msg_type=7` 并 pop markdown）；
+`aiocqhttp` 不受影响，维持纯文本。`is_qq_official_group_target(target)`：`qq_official` 且第二段不是
+`GroupMessage` 时返回 False（配置加载时 `default_target_group` / `alert_target` 会被置空并告警，运行时跳过该目标）。
+
+**输出兼容处理**：
+- 模板/头部 + 正文：`render_blocks` 渲染积木，`_sanitize` 净化（`**`/`` ` ``/`~~`/`*`，`sanitize_body` 控制），
+  `max_message_length` 截断；
+- 用户模板（含视频积木）拆为视频链 + Markdown 链；长链接/按钮独立 Markdown 链（富媒体链会 pop keyboard）；
+- 多目标：逐目标发送，单目标失败不影响其他目标；`send` 捕获异常返回 `(False, err)`（`str(e)` 为空时退回异常类型名）。
 
 ---
 
-## 8. 插件装配与生命周期（main.py）
+## 8. 插件装配与生命周期（`main.py`）
 
 ```python
+@register("astrbot_plugin_douyin_dm_mover", "cyqmq", "...", _PLUGIN_VERSION, repo)
 class DouyinForwardPlugin(Star):
-    def __init__(self, context: Context):
-        self.gateway = build_gateway(self.config)
-        self.engine = ForwardEngine(context, self.config)
-        self.alert = AlertService(context, self.config)
-        self._bg = asyncio.create_task(self._run())
-
-    async def _run(self):
+    def __init__(self, context, config):
+        # 清理自身模块缓存（重载兜底）→ _resolve_data_dir() → build_gateway
+        # → ForwardManager → MessageListener → LogRing → DashboardApi.register()
+    async def initialize(self):
+        self.logring.attach()
         await self.gateway.start()
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(self._consume_messages())
-            tg.create_task(self._consume_events())
+        self._tasks = [
+            asyncio.create_task(self.listener.consume_messages()),
+            asyncio.create_task(self.listener.consume_events()),
+            asyncio.create_task(self.forward_manager.retry.run()),
+        ]
+    async def terminate(self):
+        # 取消全部 task → logring.detach() → gateway.stop()
 ```
 
-- 命令：`/dyf status`、`/dyf reload`、`/dyf test`
-- `terminate()`：`gateway.stop()` + 取消 task
-- 持久化只在 `data/`（self_uid 缓存、去重状态），不写插件目录
+- **版本号单一来源**：`_PLUGIN_VERSION` 从 `metadata.yaml` 的 `version:` 读取（读取失败回退 `0.0.0` 并告警），
+  `@register` 使用该值，避免手写漂移。
+- **数据目录**：`_resolve_data_dir()` 锚定 `get_astrbot_data_path()/plugin_data/douyin_dm_mover`（取不到时回退
+  相对 `data/plugin_data/douyin_dm_mover` 的绝对路径）；若旧版 `data/dyf/{session.json,device.json}` 存在且新目录缺同名文件，
+  启动时复制迁移（失败仅告警）。
+- **命令**：`/dyf status | uid <uid> | login | logout | mfa [code] | test [群号]`（见 §14）。
+- **持久化只写数据目录**（session/device/self_uid/friends/profile 缓存、`failed_sends.json`、`logs.jsonl`），不写插件目录。
+- **重载**：`_purge_own_modules` 清理 `dyf_gateway`/`dyf_core`/`dyf_config` 与插件主模块缓存；Web `reload` 走
+  `star_manager.reload("astrbot_plugin_douyin_dm_mover")`（30s 超时）。
 
 ---
 
@@ -327,80 +498,153 @@ class DouyinForwardPlugin(Star):
 | # | 决策 | 结论 |
 |---|---|---|
 | D1 | 网关模式 | 默认 `inprocess`（线程）；`subprocess` 作为可选硬隔离，同一接口 |
-| D2 | 路由匹配 | 按序匹配、支持多命中；`match_all` 开关 |
-| D3 | 视频卡片输出 | 文本摘要 + 视频链接（标题 + `douyin.com/video/{itemId}`），可选封面图 |
-| D4 | 依赖策略 | 内嵌 `vendored/` 子集，不引整仓 pip 依赖 |
+| D2 | 路由匹配 | 按序全量匹配、支持多命中；每条路由产出全部 `targets`；未命中回退 `default_target_group` |
+| D3 | 视频卡片输出 | 文本摘要 + 视频链接（标题 + `douyin.com/video/{itemId}`），可选卡片图与详情补全 |
+| D4 | 依赖策略 | 内嵌 `vendored/` 子集，不引整仓 pip 依赖；依赖由 `metadata.yaml` / `requirements.txt` 声明 |
+| D5 | 模板卡 | 独立实体 `template_cards` + 连接级映射 `route.tgt_cards`；旧 `route.template_card` 仅迁移源 |
+| D6 | 文本与媒体 | 均通过 `context.send_message(origin, chain)` 投递；`qq_official` 仅群聊、可开 markdown |
+| D7 | 可靠性 | 失败缓存保存投递配方与 attempts；全失败才告警；缓存原子写盘并记录异常 |
 
 ---
 
 ## 10. 风险与合规说明
 
-- **非官方接入风险**：个人号 + WebSocket/Protobuf 接收私信属非官方方案，存在抖音风控/封号风险。代码需做好异常捕获与日志，网关异常不拖垮 AstrBot。
+- **非官方接入风险**：个人号 + WebSocket/Protobuf 接收私信属非官方方案，存在抖音风控/封号风险。代码做好异常捕获与日志，网关异常不拖垮 AstrBot。
 - **协议漂移**：抖音可能变更 protobuf/端点，由 `vendored/` + `converter.py` 局部消化；`gateway_mode="subprocess"` 可降低影响面。
-- **QQ 侧**：依赖 AstrBot 已部署的 NapCat/官方 Bot，`unified_msg_origin` 构造需匹配实际适配器实例 id。
+- **QQ 侧**：依赖 AstrBot 已部署的 NapCat/官方 Bot，`unified_msg_origin` 构造需匹配实际适配器实例 id；`qq_official` 私聊目标被忽略/跳过。
+- **登录后端差异**：`alemonjs` 默认 imdesktop 扫码不产票，需票据/风控场景可切 `alemonjs_www` 或 `douyin_spider`。
 
 ---
 
-## 11. 实现顺序建议（后续）
+## 11. 实现顺序（已完成，保留作历史）
 
-1. `core/model.py` + `gateway/base.py`（抽象先行）
-2. `gateway/douyin/vendored/` 子集 + `converter.py` + `detector.py` + `self_uid.py` + `peer.py`
-3. `core/rules.py`、`core/router.py`、`core/ratelimit.py`、`core/cache_manager.py`
-4. `core/message_builder.py`、`core/message_sender.py`（含 origin 解析、截断、净化）
-5. `core/forward_manager.py`、`core/retry_manager.py`、`core/alert.py`
-6. `config.py` + `main.py` 装配 + `/dyf` 命令
+1. `dyf_core/model.py` + `dyf_gateway/base.py`（抽象先行）
+2. `dyf_gateway/douyin/vendored/` 子集 + `converter.py` + `detector.py` + `self_uid.py` + `peer.py`
+3. `dyf_core/rules.py`、`router.py`、`ratelimit.py`、`cache_manager.py`
+4. `dyf_core/message_builder.py`、`message_sender.py`（含 origin 解析、截断、净化）
+5. `dyf_core/forward_manager.py`、`retry_manager.py`、`alert.py`
+6. `dyf_config.py` + `main.py` 装配 + `/dyf` 命令
+7. 1.50.0：`forward_manager` 流水线化、重试配方保真、`dashboard_parts` 拆分、测试与 CI
 
 ---
 
 ## 12. 参考实现映射（已分析源码）
 
-| 参考插件 | 吸收的模式 | 落到本设计 |
+| 参考插件 | 吸收的模式 | 落到本实现 |
 |---|---|---|
-| `astrbot_plugin_turnrig` | Listener / ForwardManager / MessageBuilder / MessageSender 职责切分；OneBot 节点格式；去重（batch_hash + in_flight）；限流（Semaphore+sleep）；自我消息过滤（self_id 对比）；失败缓存+周期重试 | `core/listener.py`、`forward_manager.py`、`message_builder.py`、`message_sender.py`、`cache_manager.py`、`retry_manager.py` |
-| `astrbot_plugin_discord_qq_bridge` | 最小发送链路 `context.send_message(f"aiocqhttp:GroupMessage:{gid}", MessageChain)`；多目标循环；长度截断；markdown 剥除 + mention 转换；`[转发]` 模板 | `core/message_sender.py`、`formatter` 净化与截断 |
-| `astrbot_sowing_discord` | 抽象 `Rule.evaluate()->bool` 基类 + 具体规则独立封装；`storage/` 缓存与规则评估分离 | `core/rules.py`、`cache_manager.py` + `data/` |
-| `qzone Message Sender`（GitHub 未检索到，以用户描述为准） | 按接收方类型条件路由；`[转发]` 前缀格式化模板 | `router.py`（目标类型条件）、`formatter.header` 前缀模板 |
+| `astrbot_plugin_turnrig` | Listener / ForwardManager / MessageBuilder / MessageSender 职责切分；去重与 `in_flight`；限流窗口；自我消息过滤；失败缓存+周期重试 | `dyf_core/listener.py`、`forward_manager.py`、`message_builder.py`、`message_sender.py`、`cache_manager.py`、`retry_manager.py` |
+| `astrbot_plugin_discord_qq_bridge` | 最小发送链路 `context.send_message(f"aiocqhttp:GroupMessage:{gid}", MessageChain)`；多目标循环；长度截断；markdown 净化 | `dyf_core/message_sender.py`、`message_builder.py` 净化与截断 |
+| `astrbot_sowing_discord` | 抽象 `BaseRule.evaluate()->bool` 基类 + 具体规则独立封装；缓存与规则评估分离 | `dyf_core/rules.py`、`cache_manager.py` + 数据目录 |
+| `nonebot-plugin-parsehub` / `z-mio/ParseHub` | 信息卡片渲染、失败记账、媒体分批、视频信息规范化（见 README 致谢） | `dyf_core/card.py`、`message_builder.py`、`dyf_gateway/douyin/video.py` |
 
 ---
 
-## 13. 登录健壮化（复用 DouYin_Spider login_api.py）
+## 13. 登录健壮化（现状）
 
-### 13.1 目标
-- 不依赖用户手动复制 cookie：扫码登录（QR）产出会话，自动持久化到插件 data 目录。
-- 会话持久化：`data/dyf/session.json`（cookie/ticket/ts_sign/client_cert/private_key/dtrait_blob/uid/device_id），
-  参考 douyin-im 的 dataDir 与 douyin-chat-mcp-server 的卷映射——便于备份与容器化部署。
-- 登录与私信接收共享同一份 cookie：登录成功 → 会话落盘 → 接收端直接读会话 cookie，无两套登录态。
+### 13.1 目标与现状
+- 不依赖手动复制 cookie：`/dyf login` 或配置台扫码（QR 推送到 `alert_target`）产出会话，自动持久化。
+- 会话持久化：`data/plugin_data/douyin_dm_mover/session.json`（cookie/ticket/ts_sign/client_cert/private_key/dtrait_blob/uid/device_id 等）；
+  旧版 `data/dyf/` 启动迁移（见 §8）。
+- 登录与私信接收共享同一份 cookie：登录成功 → `session.save(auth, backend=...)` → 同步写回配置（`douyin_cookies`/`self_uid`/`device_id`）→
+  重启接收端；接收端 `start()` 优先会话（`_apply_session_or_config`）。
 - 2046 二次验证独立支路，登录失败不静默重连。
 
-### 13.2 复用与注入（不重写）
-- **vendored/login/**：逐字节拷贝 DouYin_Spider 的 `dy_apis/login_api.py`、`builder/{auth,header,params}.py`、
-  `utils/{http_client,dy_util,fingerprint,passport,dtrait_profile,dtrait_features}.py`。保留其 P-256 密钥对
-  （`utils/passport.py` 的 `generate_ec_keypair`）与 Cookie 域过滤（`login_api.py` 的 `WWW_ONLY_COOKIES`/
-  `LOGIN_EXCLUDED_COOKIES` + `dy_util.CookieDict` + `scoped_cookies`）。依赖：`curl_cffi`、`loguru`、`ecdsa`、`cryptography`。
-- **dy_apis/douyin_api.py = 最小 shim**：仅提供 `builder/auth.py` 用到的 `DouyinAPI.get_device_id/get_my_uid`，
-  避免整包引入 google-protobuf/lxml/builder.proto（登录链路不需要 IM/HTTP 全量实现）。
-- **2046 注入（login/loader.py）**：不修改 login_api.py，patch `DYLoginApi.check_qrcode` 记录当前
-  `(auth, token)`，patch `DYLoginApi._raise_if_blocked`（保留 staticmethod 语义）拦截 `error_code=2046`：
-  转交注入的 MFA 处理器并吞掉异常 → qrcode_login 继续轮询同一 token 等放行。按 token 去重（哨兵初值）。
+### 13.2 登录后端（`login_backend`）
+- `alemonjs`（默认）：`dyf_gateway/douyin/login/alemonjs_py/` 为 `@alemonjs/douyin` 的纯 Python 移植，`alemonjs_py_login.py`
+  驱动 `qrcode_login_async`，无需 Node.js，可带回设备与 profile。
+- `alemonjs_www`：`www_login.www_qrcode_login_async`（www 扫码，响应头产票 `bd-ticket-guard-server-data` 等），IM 仍走 imdesktop。
+- `douyin_spider`：旧 `login/flow.py`（`loader.py` 注入的 vendored `login_api.py`），保留 `vendored/login/` 协议实现。
+- `mfa_mode`（`login/mfa.py` + `login/waiter.py`）：
 
-### 13.3 MFA 模式（配置 `mfa_mode`）
 | 模式 | 行为 |
 |---|---|
-| `auto_sms` | 自动调 `send_code/` 发码，验证码经 `code_source` 获取（默认 stdin；QQ 下由 `/dyf mfa <code>` 喂入） |
-| `manual_command` | 不自动发码，等待管理员 `/dyf mfa` 触发发码后再取码 |
+| `auto_sms`（默认） | 自动发码，验证码由 `CodeWaiter.code_source` 获取（默认等待，QQ 下经 `/dyf mfa <code>` 喂入） |
+| `manual_command` | 不自动发码，`/dyf mfa`（无参）触发发码后再取码 |
 | `alert_wait` | 仅告警，等待用户在抖音 App 完成验证（不发短信） |
 
-请求形状参考 catbus `second-verify.ts`：`POST login.douyin.com/passport/web/{send_code,validate_code}/`，
-body=`encrypt_uid, verify_ticket, std_verify_way=mobile_sms_verify, [std_verify_scene], [std_verify_flow_id],
-type=22, aid=6383, verify_type=300|301(按 is_safe_mobile)[, code]`；签名/Cookie 复用 DouYin_Spider
-（`_sdk_params`+`with_a_bogus`+`_passport_headers`+`scoped_cookies`+`auth.request`）。
-交互参考 karin `login.ts`：登录期全局裸消息消费（同一管理会话）喂码，超时 5 分钟。
+### 13.3 Gateway 登录接口（inprocess 与 subprocess 同接口）
+`login(timeout)`、`logout()`、`import_login(cookie_str, ticket)`、`trigger_mfa_send()`、`submit_mfa_code(code)`、
+`login_in_progress()`、`last_qr_content()`、`set_self_uid(uid)`、`fetch_groups()`。
+`login(timeout)` 发出 `login_started` → `qr` → 成功 `login_ok` / 失败 `error`；`logout` 发 `logout` 并清除会话文件。
 
 ### 13.4 命令
-- `/dyf login`：扫码登录（QR 推送到 `alert_target`），成功保存会话并重启接收端。
+- `/dyf login`：扫码登录（二维码推送 `alert_target`），成功保存会话并重启接收端。
 - `/dyf logout`：登出并清除会话。
-- `/dyf mfa [code]`：无参=触发发码（manual_command）；带码=提交验证码。
+- `/dyf mfa [code]`：无参 = 触发发码；带码 = 提交验证码。
+- `/dyf status` / `/dyf uid <uid>` / `/dyf test [群号]`。
 
 ### 13.5 文件
-`gateway/douyin/login/{loader,session,mfa,waiter,flow}.py`；网关新增 `login/logout/trigger_mfa_send/submit_mfa_code`，
-`start()` 会话优先（`_apply_session_or_config`）；`AlertService` 处理 `qr/mfa/login_*` 事件。
+`dyf_gateway/douyin/login/{flow,session,mfa,waiter,loader,www_login,alemonjs_py_login}.py`、`alemonjs_py/*`、
+`dyf_gateway/douyin/vendored/login/*`；`AlertService` 处理 `auth_failure/error/qr/mfa/login_started/login_ok/logout` 事件。
+
+---
+
+## 14. 控制面与可观测（1.50.0）
+
+### 14.1 `/dyf` 命令（`main.py`）
+| 命令 | 行为 |
+|---|---|
+| `/dyf status` | 登录态、`self_uid`、抖音来源开关/类型开关、路由数、失败缓存条数 |
+| `/dyf uid <uid>` | 校验数字 → `gateway.set_self_uid(v)`（缓存 + subprocess 下发） |
+| `/dyf login` | 后台任务 `gateway.login(login_timeout)`，立即返回提示 |
+| `/dyf logout` | `gateway.logout()` |
+| `/dyf mfa [code]` | 有码 `submit_mfa_code`；无码 `trigger_mfa_send` |
+| `/dyf test [群号]` | `sender.send_raw_text(t, "dyf 测试消息")`，缺省目标取 `default_target_group` |
+
+### 14.2 DashboardApi（Web API）
+`dashboard.py` 为 façade，保留 `from dyf_core.dashboard import DashboardApi` 导入路径与全部 `douyin_dm_mover/*` 路由；
+内部拆为 `dyf_core/dashboard_parts/`：`helpers.py`（纯函数：`_targets_of`、`_route_diff`、`_qr_data_url`、
+`_bad_placeholders`、`validate_layout`、`_persist_templates_checked` 等）+ `Core` / `Config` / `Templates` /
+`Account` / `Targets` 领域 mixin。已注册路由分组：
+
+| 领域 | 路由（`douyin_dm_mover/` 前缀） | 说明 |
+|---|---|---|
+| Core（`core.py`） | `register()` + `status`(GET)、`senders`(GET)、`records`(GET)、`records/clear`(POST)、`qrcode`(GET)、`qrcode/refresh`(POST)、`logs`(GET)、`logs/clear`(POST)、`reload`(POST) | 路由注册、运行状态、二维码、搬运记录、日志、重载 |
+| Config（`config.py`） | `config/get`(GET)、`config/set`(POST) | 读取配置+schema、保存配置（路由 diff 日志、热更新、迁移） |
+| Templates（`templates.py`） | `templates/get`(GET)、`templates/set`(POST)、`render`(POST)、`messages/draft`(GET/POST)、`messages/publish`(POST) | 模板读写校验、同源渲染预览、草稿与发布 |
+| Account（`account.py`） | `login`(POST)、`logout`(POST)、`mfa`(POST)、`profile`(GET)、`friends`(GET)、`follow`(POST)、`import_cookies`(POST)、`source_groups`(GET) | 登录生命周期、MFA、账户资料、好友列表/回关、导入 www Cookie、抖音源群列表 |
+| Targets（`targets.py`） | `groups`(GET)、`platforms`(GET)、`umos`(GET) | QQ 可发送群列表、平台实例、已记录 UMO |
+
+### 14.3 可观测组件
+- **`LogRing`**（`dyf_core/logs.py`）：挂载到 `astrbot.api.logger` 的 `logging.Handler`，捕获含 `[dyf]` 的日志，
+  保留最近 200 条（`deque`），按 `log_level` 过滤，JSONL 持久化到数据目录 `logs.jsonl`（>2MB 重写为最近条目），
+  重载后恢复；`attach()`/`detach()` 随 `initialize`/`terminate` 启停。
+- **`RecentStore`**（`tracker.py`）：内存态最近发送者（60 条）与搬运记录（120 条，每目标一条），重启清空，仅供 Web 视图。
+- **`AlertService`**（`alert.py`）：`alert_target` 推送登录事件/二维码/MFA、登录态失效（`alert_only_once`）与全失败告警。
+- **Web 构建产物**：`web/`（Vue 3 + Vite + Vue Flow + GridStack）`npm run build` 输出到 `views/status/`
+  （`index.html`、`assets/`、`cards-test-components.html`）。
+
+---
+
+## 15. 测试与 CI（1.50.0）
+
+### 15.1 目录与桩
+```
+tests/
+├── __init__.py
+├── helpers.py      # astrbot.* 最小桩（api/event/message_components/star/web/astrbot_path）
+│                   # FakeContext（记录 send_message、fail_targets/failures_left）、FakeGateway
+│                   # make_msg / make_config（独立临时 data 目录）
+├── conftest.py     # fixtures: fake_context / fake_gateway / msg_factory / config_factory
+└── test_*.py       # 各模块用例
+```
+
+`helpers.py` 导入时即安装桩到 `sys.modules`（`_install_astrbot_stubs`），`dyf_core` / `dyf_gateway` 可在无 AstrBot 的
+CI 环境导入。`pytest.ini` 配置 `pythonpath=.`、`testpaths=tests`。
+
+### 15.2 覆盖模块
+- 转换器分类（`converter._classify`、群聊/单聊、跳过类型）；
+- 路由匹配、多目标与 `_migrate_tgt_cards`；
+- 去重键优先级与窗口；
+- `MessageSender.normalize_target` / `is_qq_official_group_target` 与 markdown 行为；
+- `MessageBuilder` 积木渲染/校验/`build_chain`/`build_template_chains`；
+- `ForwardManager.handle` 编排：准入丢弃原因、去重/限流/无路由、多目标、连接级模板卡、媒体分批、全失败才告警；
+- `CacheManager` 原子写盘/损坏容错/attempts 持久化、`RetryManager` 按 payload 配方重试与超限丢弃；
+- `DashboardApi` 路由注册与配置/模板接口（基于 `FakeContext.register_web_api`）。
+
+### 15.3 CI（`.github/workflows/ci.yml`）
+1. 安装 Python 与依赖（含 pytest、ruff）；
+2. `ruff check .`（`ruff.toml`，`tests/**` 放宽惯用写法）；
+3. `python -m compileall` 校验语法；
+4. `pytest`；
+5. `web/`：`npm ci` + `npm run build` 验证前端可构建（产物 `views/status/`）。

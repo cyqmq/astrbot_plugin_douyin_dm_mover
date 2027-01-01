@@ -272,6 +272,30 @@ class MessageBuilder:
         rendered = self._render_blocks(self._sort_flat_blocks(blocks), ctx, markdown=markdown)
         return self._render_text(rendered, ctx, markdown=markdown)
 
+    def build_template_chains(self, tpl: dict, msg: InboundMessage) -> list[MessageChain]:
+        """按模板 msg_type 分派渲染单个已保存模板（模板卡转发/失败重试共用）。
+
+        media → Image/Video 媒体链；markdown → _chains_from_markdown（解析 [[video:…]]/按钮）；
+        plain（或 auto 且 markdown 关闭）→ 单条 Plain。模板缺失/blocks 为空/渲染为空 → []。
+        """
+        blocks = (tpl or {}).get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            return []
+        ctx = self._context(msg)
+        mt = str(tpl.get("msg_type") or "auto")
+        if mt == "media":
+            mc = self._media_chain_from_blocks(blocks, ctx)
+            return [mc] if mc else []
+        markdown = mt == "markdown" or (mt == "auto" and self.markdown_enabled)
+        content = self.render_blocks(blocks, ctx, markdown=markdown)
+        if not content.strip():
+            return []
+        if markdown:
+            video_first = self._video_first(blocks)
+            btn_ys = self._button_ys(tpl, None)
+            return self._chains_from_markdown(content, video_first, btn_ys) or []
+        return [MessageChain([Plain(content)])]
+
     def _header(self, msg: InboundMessage, for_media: bool = False) -> str:
         ctx = self._context(msg)
         # 媒体链（视频/语音/文件）强制纯文本：避免 Markdown 语法原样暴露
@@ -393,7 +417,10 @@ class MessageBuilder:
                     parts.append(Plain(f"\n[图片] {url}"))
             else:
                 parts.append(Plain(f"\n[附件] {url}"))
-        if len(parts) <= 1:
+        # with_text=True 时 parts 至少含 header：只有 header、无正文/媒体 → 不发送；
+        # with_text=False（媒体分批的后续批）时 parts 全是媒体：单个媒体也是有效链，
+        # 不能按 len<=1 丢弃（否则奇数媒体分批的最后一张会被静默吞掉）。
+        if not parts or (with_text and len(parts) <= 1):
             return None
         chain = MessageChain(parts)
         if auto_btn_url:

@@ -193,5 +193,87 @@
     "type": "int",
     "default": 5,
     "description": "失败重试次数上限（超过丢弃，防无限重试）"
+  },
+  "sources": {
+    "type": "object",
+    "default": {
+      "douyin": {
+        "enabled": true,
+        "types": {
+          "text": true,
+          "image": true,
+          "video_card": true,
+          "emoji": false,
+          "voice": false,
+          "other": true
+        }
+      }
+    },
+    "description": "来源/类型开关（嵌套对象；通常由 Web 控制台维护）"
+  },
+  "dedup_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "启用去重（同一消息在去重窗口内重复推送只转发一次）"
+  },
+  "dedup_window_seconds": {
+    "type": "int",
+    "default": 300,
+    "description": "去重窗口（秒）"
+  },
+  "rate_limit_global_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "启用全局限流（所有会话合计每分钟发送上限）"
+  },
+  "rate_limit_global_max_per_min": {
+    "type": "int",
+    "default": 30,
+    "description": "全局限流上限（条/分钟）"
+  },
+  "rate_limit_sender_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "启用按发送者/会话限流"
+  },
+  "rate_limit_sender_max_per_min": {
+    "type": "int",
+    "default": 10,
+    "description": "按发送者/会局限流上限（条/分钟）"
+  },
+  "keyword_filters": {
+    "type": "string",
+    "default": "",
+    "description": "关键词过滤（逗号分隔，命中即丢弃）"
+  },
+  "require_peer": {
+    "type": "bool",
+    "default": false,
+    "description": "仅转发已解析对端的消息（未解析对端时丢弃）"
+  },
+  "senders_blacklist": {
+    "type": "string",
+    "default": "",
+    "description": "发送者黑名单（逗号分隔 uid；命中丢弃）"
+  },
+  "senders_whitelist": {
+    "type": "string",
+    "default": "",
+    "description": "发送者白名单（逗号分隔 uid；非空时仅放行名单内）"
+  },
+  "template_cards": {
+    "type": "list",
+    "default": [],
+    "description": "连接级模板卡实体 [{id, enabled, templates}]；由 Web 画布自动维护，勿手输"
+  },
+  "draft_layout": {
+    "type": "string",
+    "default": "",
+    "description": "消息草稿布局（画布 blocks 坐标 JSON，编辑器暂存；勿手输）"
+  },
+  "ua": {
+    "type": "string",
+    "default": "",
+    "description": "抖音 HTTP 请求 User-Agent（可选；留空使用内置默认 UA）"
   }
 }

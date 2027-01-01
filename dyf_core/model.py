@@ -57,6 +57,7 @@ class InboundMessage:
             "type": self.type.value,
             "text": self.text,
             "media_urls": list(self.media_urls),
+            "video_url": self.video_url,
             "card": self.card,
             "timestamp": int(self.timestamp),
             "is_outgoing": self.is_outgoing,

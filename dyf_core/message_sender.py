@@ -29,6 +29,10 @@ class MessageSender:
             return "", None
         if t.startswith("qq:group:"):
             gid = t.split(":", 2)[2]
+            # 简写群号必须为非空纯数字：空群号/含额外冒号/非数字均视为非法简写，
+            # 按空目标语义返回，不构造畸形 origin
+            if not gid.isdigit():
+                return "", None
             return self.build_origin(gid), gid
         parts = t.split(":")
         if len(parts) == 3 and parts[1].lower().startswith("group"):

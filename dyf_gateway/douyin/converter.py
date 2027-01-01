@@ -36,6 +36,9 @@ def _timestamp_of(raw: dict) -> int:
 
 
 def _first_url(obj) -> str:
+    # 兼容直接传入字符串 URL（如 content["url"] 为纯字符串）
+    if isinstance(obj, str):
+        return obj
     if isinstance(obj, dict):
         url_list = obj.get("url_list") or obj.get("origin_url_list") or []
         if isinstance(url_list, list) and url_list:
@@ -154,11 +157,14 @@ class DouyinConverter:
                 cover_urls = [cu]
             return MessageType.VIDEO_CARD, text, cover_urls, content
         if msg_type == 27:  # 图片
-            url = (
-                content.get("resource_url", {}).get("origin_url_list")
-                or content.get("resource_url", {}).get("url_list")
-                or [""]
-            )
+            # resource_url 缺失/None/非 dict 时安全回退为空，不抛异常
+            resource = content.get("resource_url")
+            if not isinstance(resource, dict):
+                resource = {}
+            url = resource.get("origin_url_list") or resource.get("url_list") or [""]
+            # 容错：url 字段为单个字符串（非列表）时按单元素列表处理
+            if not isinstance(url, list):
+                url = [url]
             urls = [str(u) for u in url if u]
             return MessageType.IMAGE, "", urls, None
         if msg_type == 5:  # 表情

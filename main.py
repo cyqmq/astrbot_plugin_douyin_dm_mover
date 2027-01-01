@@ -70,11 +70,27 @@ def _resolve_data_dir() -> str:
     return target
 
 
+def _plugin_version() -> str:
+    """插件版本以 metadata.yaml 为唯一来源（避免 main.py 手写版本号漂移）。"""
+    try:
+        meta = os.path.join(_PLUGIN_ROOT, "metadata.yaml")
+        with open(meta, encoding="utf-8") as f:
+            for line in f:
+                if line.strip().startswith("version:"):
+                    return line.split(":", 1)[1].strip().strip("'\"") or "0.0.0"
+    except Exception as e:
+        logger.warning(f"[dyf] 读取 metadata.yaml 版本失败: {e}")
+    return "0.0.0"
+
+
+_PLUGIN_VERSION = _plugin_version()
+
+
 @register(
     "astrbot_plugin_douyin_dm_mover",
     "cyqmq",
     "把抖音 Bot 账号收到的私信视频/分享卡片，自动搬进指定 QQ 群。",
-    "0.13.0",
+    _PLUGIN_VERSION,
     "https://github.com/cyqmq/astrbot_plugin_douyin_dm_mover",
 )
 class DouyinForwardPlugin(Star):

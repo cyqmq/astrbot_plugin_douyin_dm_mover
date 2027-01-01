@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [1.50.0] - 2027-01-01
+
+### Added
+- **测试体系与 CI**：新增 `tests/`（`tests/helpers.py` 最小 astrbot 桩 + `FakeContext`/`FakeGateway`/`make_msg`/`make_config`，`conftest.py` 夹具）与 `.github/workflows/ci.yml`（`ruff check`、`compileall`、`pytest`、`web` 的 `npm ci` + `npm run build`）。
+- **发送者黑白名单**：`senders_blacklist` / `senders_whitelist`（逗号分隔 uid，匹配 `sender_id` 或 `peer_id`；黑名单命中丢弃，白名单非空时仅放行名单内）。
+- **schema 补全 12 键**：`sources`、`dedup_enabled`、`dedup_window_seconds`、`rate_limit_global_enabled`、`rate_limit_global_max_per_min`、`rate_limit_sender_enabled`、`rate_limit_sender_max_per_min`、`keyword_filters`、`require_peer`、`senders_blacklist`、`senders_whitelist`、`template_cards` 写入 `_conf_schema.json`。
+- **`ForwardManager.handle` 流水线化 + `DeliveryReport`**：准入判定（outgoing/source_disabled/type_disabled/peer_unknown/keyword_filter/sender_blacklist/sender_whitelist）→ 去重（`deduped`）→ 限流（`rate_limited`）→ 路由（`no_route`）→ 构建/投递 → 记账/重试/告警；返回 `DeliveryReport`（`dropped_reason`、`ok_count`、`fail_count`、`fail_errors`、`targets`），丢弃原因显式化。
+- **重试配方与尝试次数持久化**：失败缓存条目保存投递配方 `payload`（`{"version":1,"items":[{"kind":"template","tpl":...,"skip":n} | {"kind":"default","card_image":bool,"media":[...],"with_text":bool,"skip":n}]}`）与 `attempts`；`RetryManager` 按配方重建（保留模板卡替换、卡片图重渲染、媒体分批），超 `retry_max_attempts` 丢弃；旧条目无 `payload` 回退 `build_chain` 整体重建。
+- **控制台后端拆分**：`dyf_core/dashboard.py` 拆分为 façade + `dyf_core/dashboard_parts/`（helpers 纯函数 + Core/Config/Templates/Account/Targets 领域 mixin），`DashboardApi` 导入路径与 Web API 路由不变。
+- **文档同步**：`README.md` 重写、`DESIGN.md` 更新至 1.50.0 现状（新增控制面与测试章节）。
+
+### Changed
+- **版本号单一来源**：`main.py` 的 `@register` 版本号改为读取 `metadata.yaml`（`_PLUGIN_VERSION`），不再手写。
+- **元数据与依赖对齐**：`metadata.yaml` 版本升至 `1.50.0`，`pip_install` 与 `requirements.txt` 依赖列表对齐。
+
+### Fixed
+- **版本号漂移**：修复 `metadata.yaml`（1.49.0）与 `main.py`（0.13.0）版本不一致。
+- **schema 缺键**：修复 `forward_manager` 读取但 `_conf_schema.json` 缺失配置键的问题。
+- **重试丢失语义与尝试次数清零**：修复重试重建丢失模板卡替换、卡片图、媒体分批语义，以及 `attempts` 仅内存态、重启清零的问题。
+- **缓存落盘静默吞异常**：失败缓存改为 `tmp + os.replace` 原子写盘；读取损坏、写入失败记录 `logger.warning`，不再静默 `pass`。
+
+### Tests
+- 新增转换器分类、路由匹配/迁移、去重键优先级、目标归一化、模板渲染/校验、转发编排（多目标/模板卡/分批/全失败告警）、缓存与重试配方、Dashboard API 等 pytest 用例；CI 执行 ruff、compileall、pytest 与前端构建。
+
 ## [1.49.0] - 2026-11-16
 
 ### Added

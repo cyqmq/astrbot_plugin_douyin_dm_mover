@@ -50,7 +50,15 @@ def _type_set(values) -> set[MessageType]:
 
 
 def _str_set(values) -> set[str]:
-    return {str(v) for v in (values or []) if str(v)}
+    # 过滤 None 与空白字符串；保留去首尾空白后的值，避免 None 变成 "None"
+    out: set[str] = set()
+    for v in values or []:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if s:
+            out.add(s)
+    return out
 
 
 def _migrate_tgt_cards(config: dict) -> None:
@@ -79,6 +87,11 @@ def _migrate_tgt_cards(config: dict) -> None:
         templates = tc.get("templates")
         if not isinstance(templates, list) or not templates:
             continue
+        # 先算有效目标：无 targets/target 的路由跳过，不生成孤儿实体
+        targets = item.get("targets") or ([item.get("target")] if item.get("target") else [])
+        target_list = [str(t) for t in targets if t]
+        if not target_list:
+            continue
         new_id = f"tcard{seq}"
         while new_id in exist_ids:
             seq += 1
@@ -88,10 +101,7 @@ def _migrate_tgt_cards(config: dict) -> None:
         cards.append(
             {"id": new_id, "enabled": bool(tc.get("enabled", True)), "templates": list(templates)}
         )
-        targets = item.get("targets") or ([item.get("target")] if item.get("target") else [])
-        mapping = {str(t): new_id for t in targets if t}
-        if mapping:
-            item["tgt_cards"] = mapping
+        item["tgt_cards"] = dict.fromkeys(target_list, new_id)
 
 
 class RouteResolver:

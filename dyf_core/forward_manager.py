@@ -1,12 +1,13 @@
 """ForwardManager：转发编排。流程见 DESIGN.md §6.3。"""
 from __future__ import annotations
 
+import copy
 import hashlib
 import time
+from dataclasses import dataclass, field
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
-from astrbot.api.message_components import Plain
 
 from dyf_config import DEFAULT_DATA_DIR
 from dyf_core.alert import AlertService
@@ -18,7 +19,12 @@ from dyf_core.model import InboundMessage, MessageType
 from dyf_core.ratelimit import RateLimiter
 from dyf_core.retry_manager import RetryManager
 from dyf_core.router import Route, RouteResolver, _migrate_tgt_cards
-from dyf_core.rules import ComposeRule, KeywordFilterRule
+from dyf_core.rules import (
+    ComposeRule,
+    KeywordFilterRule,
+    SenderBlacklistRule,
+    SenderWhitelistRule,
+)
 from dyf_core.tracker import RecentStore
 
 
@@ -28,6 +34,28 @@ def _csv(value) -> list[str]:
     if isinstance(value, str):
         return [x.strip() for x in value.split(",") if x.strip()]
     return []
+
+
+@dataclass
+class DeliveryReport:
+    """一次 handle 的结构化投递结果（调用方可忽略返回值）。"""
+
+    ok_count: int = 0
+    fail_count: int = 0
+    fail_errors: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+    dropped_reason: str | None = None
+
+
+@dataclass
+class _TargetResult:
+    """单目标投递统计（内部使用）。"""
+
+    target: str
+    ok: int = 0
+    fail: int = 0
+    errors: list[str] = field(default_factory=list)
+    skipped: bool = False
 
 
 class ForwardManager:
@@ -95,6 +123,9 @@ class ForwardManager:
                 KeywordFilterRule(_csv(config.get("keyword_filters"))),
             ]
         )
+        # 发送者名单：候选 uid = sender_id / peer_id（黑名单优先于白名单）
+        self.sender_blacklist = SenderBlacklistRule(config.get("senders_blacklist"))
+        self.sender_whitelist = SenderWhitelistRule(config.get("senders_whitelist"))
         self._in_flight: set[str] = set()
         self.tracker = RecentStore()
 
@@ -137,7 +168,7 @@ class ForwardManager:
         config["template_version"] = 2
         logger.info("[dyf] 模板结构已迁移至 v2（content → text 积木）")
 
-    # ---- 来源/类型开关 ----
+    # ---- 准入判定（来源/类型/对端/关键词/发送者名单）----
     def _source_enabled(self, platform: str) -> bool:
         sources = self.config.get("sources") or {}
         if isinstance(sources, dict) and platform in sources:
@@ -153,6 +184,37 @@ class ForwardManager:
         # 无 sources 配置时回退到顶层 types_* 开关
         key = "types_" + msg.type.value
         return bool(self.config.get(key, True))
+
+    def _admission_drop(self, msg: InboundMessage) -> str | None:
+        """准入判定集中入口：返回丢弃原因，None 表示放行。"""
+        if msg.is_outgoing:
+            return "outgoing"
+        if not self._source_enabled(msg.source_platform):
+            return "source_disabled"
+        if not self._type_enabled(msg):
+            return "type_disabled"
+        if self.require_peer and msg.peer_id is None:
+            return "peer_unknown"
+        if not self.global_filter.evaluate(msg):
+            return "keyword_filter"
+        if not self.sender_blacklist.evaluate(msg):
+            return "sender_blacklist"
+        if not self.sender_whitelist.evaluate(msg):
+            return "sender_whitelist"
+        return None
+
+    @staticmethod
+    def _log_drop(msg: InboundMessage, reason: str) -> None:
+        """丢弃日志：保留原语义并带原因。"""
+        if reason == "peer_unknown":
+            logger.debug("[dyf] 未解析对端且 require_peer=true，跳过(peer_unknown)")
+        elif reason == "keyword_filter":
+            logger.debug("[dyf] 全局过滤命中，跳过(keyword_filter)")
+        else:
+            logger.debug(
+                f"[dyf] 丢弃({reason}): message_id={msg.message_id} type={msg.type.value} "
+                f"peer={msg.peer_id} sender={msg.sender_id}"
+            )
 
     def _dedup_key(self, msg: InboundMessage) -> str:
         # 视频卡：抖音 WS 同一作品推两帧（server_message_id 不同、conv 一标准一纯数字），
@@ -203,86 +265,168 @@ class ForwardManager:
             return None
         return tc
 
+    # ---- 投递计划 / 渲染 ----
+    def _build_plan_items(
+        self,
+        tc: dict | None,
+        msg: InboundMessage,
+        card_image: bytes | None,
+        batches: list[tuple[list[str], bool]],
+    ) -> list[dict]:
+        """按目标构建可 JSON 序列化的投递计划项（失败缓存 payload / 重试共用）。
+
+        - 模板卡路径：逐模板按 name 查 config.templates，缺失/空 blocks → warning 跳过；
+          有效项 {"kind": "template", "tpl": 模板快照}。
+        - 默认路径：每批 {"kind": "default", "card_image": bool, "media": [...], "with_text": bool}。
+        """
+        if tc:
+            items: list[dict] = []
+            for name in tc.get("templates") or []:
+                tpl = next(
+                    (t for t in (self.config.get("templates") or []) if t.get("name") == name),
+                    None,
+                )
+                blocks = (tpl or {}).get("blocks")
+                if not tpl or not isinstance(blocks, list) or not blocks:
+                    logger.warning(f"[dyf] 模板卡「{name}」缺失或空，跳过")
+                    continue
+                items.append({"kind": "template", "tpl": copy.deepcopy(tpl)})
+            return items
+        return [
+            {
+                "kind": "default",
+                "card_image": bool(card_image is not None and is_first),
+                "media": list(media_slice),
+                "with_text": bool(is_first),
+            }
+            for media_slice, is_first in batches
+        ]
+
+    def _render_item(
+        self,
+        item: dict,
+        msg: InboundMessage,
+        card_image: bytes | None,
+    ) -> list[MessageChain]:
+        """按计划项渲染消息链列表（统一为 list；None/空过滤）。"""
+        if item.get("kind") == "template":
+            return list(self.builder.build_template_chains(item["tpl"], msg) or [])
+        chains = self.builder.build_chain(
+            msg,
+            card_image if item.get("card_image") else None,
+            item.get("media") or [],
+            with_text=bool(item.get("with_text", True)),
+        )
+        if chains is None:
+            return []
+        return [c for c in (chains if isinstance(chains, list) else [chains]) if c is not None]
+
     def _template_chains(self, tc: dict | None, msg: InboundMessage) -> list[MessageChain]:
-        """模板卡替换（需求 5.1）：入参为模板卡实体 {enabled, templates}，
-        逐模板按 name 查 config.templates，按模板 msg_type 分派（复用 build_chain 模板分支）：
-        media→媒体组件链（Image/Video，msg_type:7 富媒体）；markdown→_chains_from_markdown
-        （解析 [[video:…]]→Video、按钮→ActionRow）；plain→Plain；模板缺失/空→跳过+告警。"""
+        """模板卡替换（兼容入口）：入参为模板卡实体 {enabled, templates}，
+        逐模板按 name 查 config.templates，按模板 msg_type 分派由 builder.build_template_chains 内聚：
+        media→媒体组件链；markdown→_chains_from_markdown；plain→Plain；模板缺失/空→跳过+告警。"""
         if not tc or not tc.get("enabled") or not (tc.get("templates") or []):
             return []
-        ctx = self.builder._context(msg)
+        items = self._build_plan_items(tc, msg, None, [])
         chains: list[MessageChain] = []
-        for name in tc["templates"]:
-            tpl = next(
-                (t for t in (self.config.get("templates") or []) if t.get("name") == name),
-                None,
-            )
-            blocks = (tpl or {}).get("blocks")
-            if not tpl or not isinstance(blocks, list) or not blocks:
-                logger.warning(f"[dyf] 模板卡「{name}」缺失或空，跳过")
-                continue
-            mt = str(tpl.get("msg_type") or "auto")
-            if mt == "media":
-                # 全 Image/Video 组件链（富媒体，不经 markdown 文本）
-                mc = self.builder._media_chain_from_blocks(blocks, ctx)
-                if mc:
-                    chains.append(mc)
-                continue
-            markdown = mt == "markdown" or (mt == "auto" and self.builder.markdown_enabled)
-            content = self.builder.render_blocks(blocks, ctx, markdown=markdown)
-            if not content.strip():
-                continue
-            if markdown:
-                video_first = self.builder._video_first(blocks)
-                btn_ys = self.builder._button_ys(tpl, None)
-                sub = self.builder._chains_from_markdown(content, video_first, btn_ys)
-                if sub:
-                    chains.extend(sub)
-            else:
-                chains.append(MessageChain([Plain(content)]))
+        for item in items:
+            chains.extend(self._render_item(item, msg, None))
         return chains
 
-    async def handle(self, msg: InboundMessage) -> None:
-        if msg.is_outgoing:
-            return
-        if not self._source_enabled(msg.source_platform):
-            return
-        if not self._type_enabled(msg):
-            return
-        if self.require_peer and msg.peer_id is None:
-            logger.debug("[dyf] 未解析对端且 require_peer=true，跳过")
-            return
-        if not self.global_filter.evaluate(msg):
-            logger.debug("[dyf] 全局过滤命中，跳过")
-            return
+    async def _deliver_target(
+        self,
+        msg: InboundMessage,
+        route: Route | None,
+        target: str,
+        card_image: bytes | None,
+        batches: list[tuple[list[str], bool]],
+    ) -> _TargetResult:
+        """单目标投递：模板卡或默认分批计划 → 逐项逐链发送；某链失败写失败缓存并停止该目标后续发送。"""
+        result = _TargetResult(target=target)
+        # 命中路由名（默认组无路由 → 'default'）；连接级模板卡按 route.tgt_cards[target] 查实体
+        name = route.name if route else "default"
+        # qq_official 仅群聊：发送前跳过私聊目标（官方机器人私聊主动消息受限）
+        if not is_qq_official_group_target(target):
+            logger.warning(f"[dyf] 跳过 qq_official 私聊目标: {target}")
+            result.skipped = True
+            return result
+        logger.info(f"[dyf] 命中路由 {name} -> {target}")
+        if target in self._in_flight:
+            result.skipped = True
+            return result
+        self._in_flight.add(target)
+        try:
+            tc = self._route_tcard(route, target)
+            items = self._build_plan_items(tc, msg, card_image, batches)
+            for i, item in enumerate(items):
+                chains = self._render_item(item, msg, card_image)
+                failed = False
+                for j, chain in enumerate(chains):
+                    ok, err = await self.sender.send(target, chain)
+                    if ok:
+                        result.ok += 1
+                        logger.info(f"[dyf] 转发成功 -> {target} ({msg.type.value})")
+                        continue
+                    result.fail += 1
+                    result.errors.append(err)
+                    # 投递配方：本项跳过已成功的 j 条链，后续项原样保留（JSON 可序列化）
+                    payload = {
+                        "version": 1,
+                        "items": [dict(item, skip=j)] + [dict(x) for x in items[i + 1 :]],
+                    }
+                    self.cache.add_failed(target, msg.to_dict(), payload=payload)
+                    logger.warning(f"[dyf] 转发失败入缓存 -> {target}: {err}")
+                    failed = True
+                    break
+                if failed:
+                    break  # 本项失败，后续项/批次不再发（避免重发部分成功）
+            # 每 target 一条搬运记录（合并批结果；图集分批不产生多条）
+            self.tracker.add_record(
+                ts=int(time.time()),
+                msg_type=msg.type.value,
+                peer=msg.peer_id,
+                target=target,
+                ok=result.ok > 0,
+                error="; ".join(result.errors),
+            )
+        finally:
+            self._in_flight.discard(target)
+        return result
+
+    async def handle(self, msg: InboundMessage) -> DeliveryReport:
+        # 阶段 1：准入判定
+        reason = self._admission_drop(msg)
+        if reason:
+            self._log_drop(msg, reason)
+            return DeliveryReport(dropped_reason=reason)
+        # 阶段 2：去重
         if self.dedup_enabled and self.cache.seen(self._dedup_key(msg)):
-            logger.debug(f"[dyf] 去重跳过: {msg.message_id}")
-            return
+            logger.debug(f"[dyf] 去重跳过(deduped): {msg.message_id}")
+            return DeliveryReport(dropped_reason="deduped")
         # 去重后才记录发石者：抖音推两帧（视频卡/图集，server_message_id 不同）
         # 第二帧被去重拦，不应计入明细（否则明细两份、转发一份）
         self.tracker.add_sender(msg)
+        # 阶段 3：限流
         if not self.rate.allow(msg.group_id or msg.peer_id):
-            logger.warning(f"[dyf] 限流跳过: conv={msg.group_id or msg.peer_id}")
-            return
+            logger.warning(f"[dyf] 限流跳过(rate_limited): conv={msg.group_id or msg.peer_id}")
+            return DeliveryReport(dropped_reason="rate_limited")
 
+        # 阶段 4：路由解析
         targets = self._resolve_targets(msg)
         if not targets:
             logger.info(
-                f"[dyf] 无匹配路由，跳过: type={msg.type} conv_type={msg.conversation_type} group_id={msg.group_id} peer_id={msg.peer_id} "
+                f"[dyf] 无匹配路由，跳过(no_route): type={msg.type} conv_type={msg.conversation_type} group_id={msg.group_id} peer_id={msg.peer_id} "
                 f"routes={[{'name': r.name, 'types': sorted(map(str, r.types)), 'senders': sorted(r.senders_include), 'groups': sorted(r.groups_include), 'targets': r.all_targets()} for r in self.router.routes]}"
             )
-            return
+            return DeliveryReport(dropped_reason="no_route")
 
+        # 阶段 5：构建上下文（卡片图只算一次；媒体按 max_media_per_batch 分批，正文/卡片只进首批）
         card_image = None
         if self.card_enabled and msg.type in (MessageType.VIDEO_CARD, MessageType.IMAGE):
             import asyncio
 
             card_image = await asyncio.to_thread(render_card_safe, msg)
 
-        ok_count = 0
-        fail_count = 0
-        fail_errors: list[str] = []
-        # media 分批：每批 max_media_per_batch 个（0=不分批）；正文/卡片只进第一批
         batch = self.max_media_per_batch
         batches: list[tuple[list[str], bool]] = []
         if batch > 0 and len(msg.media_urls) > batch:
@@ -290,70 +434,18 @@ class ForwardManager:
                 batches.append((msg.media_urls[i : i + batch], i == 0))
         else:
             batches.append((list(msg.media_urls), True))
-        for route, target in targets:
-            # 命中路由名（默认组无路由 → 'default'）；连接级模板卡按 route.tgt_cards[target] 查实体
-            name = route.name if route else "default"
-            # qq_official 仅群聊：发送前跳过私聊目标（官方机器人私聊主动消息受限）
-            if not is_qq_official_group_target(target):
-                logger.warning(f"[dyf] 跳过 qq_official 私聊目标: {target}")
-                continue
-            logger.info(f"[dyf] 命中路由 {name} -> {target}")
-            if target in self._in_flight:
-                continue
-            self._in_flight.add(target)
-            target_ok = 0
-            target_fail = 0
-            target_errors: list[str] = []
-            try:
-                # B023：嵌套函数绑定循环变量（target/target_errors/fail_errors）→ 默认参数绑定
-                async def _send_one(chain: MessageChain, _t=target, _errs=target_errors, _ferrs=fail_errors) -> bool:
-                    ok, err = await self.sender.send(_t, chain)
-                    if ok:
-                        nonlocal ok_count, target_ok
-                        ok_count += 1
-                        target_ok += 1
-                        logger.info(f"[dyf] 转发成功 -> {_t} ({msg.type.value})")
-                    else:
-                        nonlocal fail_count, target_fail
-                        fail_count += 1
-                        target_fail += 1
-                        _errs.append(err)
-                        _ferrs.append(f"{_t}: {err}")
-                        self.cache.add_failed(_t, msg.to_dict())
-                        logger.warning(f"[dyf] 转发失败入缓存 -> {_t}: {err}")
-                    return ok
 
-                # 模板卡替换（需求 5.1，连接级）：该目标命中模板卡实体 → 逐模板渲染发送（替代 build_chain 批次）
-                tc = self._route_tcard(route, target)
-                if tc:
-                    for chain in self._template_chains(tc, msg):
-                        await _send_one(chain)
-                else:
-                    for media_slice, is_first in batches:
-                        chains = self.builder.build_chain(
-                            msg,
-                            card_image if is_first else None,
-                            media_slice,
-                            with_text=is_first,
-                        )
-                        if chains is None:
-                            continue
-                        for chain in (chains if isinstance(chains, list) else [chains]):
-                            if chain is None:
-                                continue
-                            if not await _send_one(chain):
-                                break  # 本批失败，后续批次不再发（避免重发部分成功）
-                # 每 target 一条搬运记录（合并批结果；图集分批不产生多条）
-                self.tracker.add_record(
-                    ts=int(time.time()),
-                    msg_type=msg.type.value,
-                    peer=msg.peer_id,
-                    target=target,
-                    ok=target_ok > 0,
-                    error="; ".join(target_errors),
-                )
-            finally:
-                self._in_flight.discard(target)
+        # 阶段 6：逐目标投递
+        ok_count = 0
+        fail_count = 0
+        fail_errors: list[str] = []
+        for route, target in targets:
+            res = await self._deliver_target(msg, route, target, card_image, batches)
+            ok_count += res.ok
+            fail_count += res.fail
+            for err in res.errors:
+                fail_errors.append(f"{target}: {err}")
+
         # delivery 结果收口：至少一成功判定，全失败才告警（部分成功不误报）
         if ok_count == 0 and fail_count:
             summary = "; ".join(fail_errors)
@@ -365,3 +457,10 @@ class ForwardManager:
             )
         elif fail_count:
             logger.info(f"[dyf] 部分转发成功 {ok_count}/{len(targets)}，失败 {fail_count}")
+
+        return DeliveryReport(
+            ok_count=ok_count,
+            fail_count=fail_count,
+            fail_errors=fail_errors,
+            targets=[t for _, t in targets],
+        )
