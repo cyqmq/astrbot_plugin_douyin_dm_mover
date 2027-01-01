@@ -10,6 +10,7 @@ from datetime import datetime
 import pytest
 
 from douyin_mover.app.activity import ActivityLog, event_to_dict, kind_text, recovery_detail
+from douyin_mover.app.alert_gate import AlertGate
 from douyin_mover.app.dedupe import DedupeWindow
 from douyin_mover.app.notify import (
     AstrBotNotifier,
@@ -24,6 +25,7 @@ from douyin_mover.core.model import (
     DeliveryJob,
     IncomingMessage,
     Match,
+    Media,
     RecoveryReport,
     RenderedMessage,
     Route,
@@ -31,6 +33,7 @@ from douyin_mover.core.model import (
     SourceStatus,
     TargetRef,
 )
+from douyin_mover.delivery.health import TargetHealth
 from douyin_mover.delivery.ports import QqSink, SendError
 from douyin_mover.delivery.queue import DeliveryQueue
 from douyin_mover.delivery.worker import DeliveryWorker
@@ -194,7 +197,34 @@ class TestSchemaUpgrade:
         assert {"sent_keys", "activity"} <= names
         jobs = DeliveryQueue(s).list()
         assert [j.id for j in jobs] == ["job_old"]
+        assert jobs[0].progress == 0
         s.close()
+
+    def test_v2_database_adds_progress_column(self, tmp_path):
+        path = tmp_path / "v2.db"
+        s = Store(path)
+        s.close()
+        # 模拟上一个版本（没有 progress 列）的数据文件
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            ALTER TABLE jobs DROP COLUMN progress;
+            UPDATE kv SET value = '2' WHERE key = 'schema_version';
+            INSERT INTO jobs (id, message_id, route_id, target_key, target_json, payload_json,
+                              status, attempts, next_at, last_error, created_at, updated_at)
+            VALUES ('job_v2', 'c1:m2', 'r1', 'aiocqhttp:group:123',
+                    '{"adapter_id":"aiocqhttp","kind":"group","target_id":"123"}',
+                    '[{"text":"hi","media":[]}]', 'pending', 1, 0, '', 1000, 1000);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        s2 = Store(path)
+        assert s2.get_kv("schema_version") == str(SCHEMA_VERSION)
+        jobs = DeliveryQueue(s2).list()
+        assert [(j.id, j.attempts, j.progress) for j in jobs] == [("job_v2", 1, 0)]
+        s2.close()
 
 
 # ============================================================
@@ -1246,3 +1276,520 @@ class TestReliabilityEndToEnd:
         # 默认设置下：失败 3 次内会重试，第 3 次失败进死信
         limiter = policy.RateLimiter(settings["rate_limit_global_per_min"], settings["rate_limit_per_target_per_min"])
         assert limiter.wait_time("t1", 1000.0) == 0.0
+
+
+# ============================================================
+# 10. 告警闸门（同一类问题短时间内只提醒一次）
+# ============================================================
+
+
+class FlakyNotifier:
+    """可设置成败的告警替身。"""
+
+    def __init__(self, result=True):
+        self.notes: list[str] = []
+        self.result = result
+
+    def notify(self, text: str) -> bool:
+        self.notes.append(text)
+        return self.result
+
+
+class TestAlertGate:
+    def test_same_alert_only_once_within_cooldown(self, store, clock):
+        notifier = FlakyNotifier()
+        gate = AlertGate(store, notifier, cooldown_seconds=300, clock=clock)
+        assert gate.cooling("dead:t1", 1000.0) is False
+        assert gate.send("dead:t1", "第一次提醒") is True
+        assert gate.send("dead:t1", "第二次提醒") is False
+        assert gate.cooling("dead:t1", 1000.0) is True
+        assert notifier.notes == ["第一次提醒"]
+        # 其它类别不受影响
+        assert gate.send("dead:t2", "别的目标") is True
+        # 冷却过了又能提醒
+        clock.advance(300)
+        assert gate.cooling("dead:t1", clock()) is False
+        assert gate.send("dead:t1", "冷却后提醒") is True
+        assert notifier.notes == ["第一次提醒", "别的目标", "冷却后提醒"]
+
+    def test_failed_alert_does_not_start_cooldown(self, store, clock):
+        notifier = FlakyNotifier(result=False)
+        gate = AlertGate(store, notifier, cooldown_seconds=300, clock=clock)
+        assert gate.send("login", "第一次没发出去") is False
+        assert gate.cooling("login", 1000.0) is False
+        notifier.result = True
+        assert gate.send("login", "第二次发出去了") is True
+        assert gate.cooling("login", 1000.0) is True
+        assert len(notifier.notes) == 2
+
+    def test_cooldown_survives_restart(self, tmp_path):
+        s1 = Store(tmp_path / "state.db")
+        clock = Clock()
+        gate1 = AlertGate(s1, FlakyNotifier(), cooldown_seconds=300, clock=clock)
+        assert gate1.send("dead:t1", "提醒") is True
+        s1.close()
+
+        s2 = Store(tmp_path / "state.db")
+        notifier = FlakyNotifier()
+        gate2 = AlertGate(s2, notifier, cooldown_seconds=300, clock=clock)
+        assert gate2.send("dead:t1", "重启后不重复提醒") is False
+        assert notifier.notes == []
+        clock.advance(300)
+        assert gate2.send("dead:t1", "过了冷却") is True
+        s2.close()
+
+    def test_clear_allows_immediate_alert(self, store, clock):
+        gate = AlertGate(store, FlakyNotifier(), cooldown_seconds=300, clock=clock)
+        assert gate.send("dead:t1", "提醒") is True
+        assert gate.send("dead:t1", "冷却中") is False
+        gate.clear("dead:t1")
+        assert gate.send("dead:t1", "恢复后马上又能提醒") is True
+
+    def test_bypass_ignores_cooldown_and_does_not_restart_it(self, store, clock):
+        notifier = FlakyNotifier()
+        gate = AlertGate(store, notifier, cooldown_seconds=300, clock=clock)
+        assert gate.send("dead:t1", "失败提醒") is True
+        clock.advance(299)
+        assert gate.send("dead:t1", "恢复提醒", bypass=True) is True
+        assert gate.cooling("dead:t1", clock()) is True
+        clock.advance(1)  # 距第一次失败提醒满 300 秒
+        assert gate.send("dead:t1", "再次失败") is True
+        assert notifier.notes == ["失败提醒", "恢复提醒", "再次失败"]
+
+    def test_cooldown_zero_always_sends(self, store, clock):
+        notifier = FlakyNotifier()
+        gate = AlertGate(store, notifier, cooldown_seconds=0, clock=clock)
+        assert gate.send("k", "a") is True
+        assert gate.send("k", "b") is True
+        assert notifier.notes == ["a", "b"]
+
+    def test_same_alert_in_flight_is_skipped(self, store, clock):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowNotifier:
+            def __init__(self):
+                self.notes = []
+
+            def notify(self, text):
+                self.notes.append(text)
+                entered.set()
+                release.wait(2.0)
+                return True
+
+        notifier = SlowNotifier()
+        gate = AlertGate(store, notifier, cooldown_seconds=300, clock=clock)
+        results = []
+
+        def worker():
+            results.append(gate.send("dead:t1", "第一条"))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert entered.wait(2.0)
+        assert gate.send("dead:t1", "并发的第二条") is False  # 正在发送，跳过
+        release.set()
+        t.join(2.0)
+        assert results == [True]
+        assert notifier.notes == ["第一条"]
+
+
+# ============================================================
+# 11. 目标冷却（连续失败先暂停一会儿）
+# ============================================================
+
+
+class TestTargetHealth:
+    def test_backoff_doubles_and_caps(self):
+        health = TargetHealth()
+        now = 1000.0
+        delays = []
+        for i in range(6):
+            delays.append(health.record_failure("t1", now, "错了"))
+            assert health.allows("t1", now) is False
+            now += delays[-1]
+            assert health.allows("t1", now) is True
+        assert delays == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+        assert health.failures("t1") == 6
+        assert health.cooldown_left("t1", now - 100.0) == 100.0
+        assert health.cooldown_left("t1", now) == 0.0
+        assert health.snapshot()["t1"]["failures"] == 6
+
+    def test_success_resets_and_reports_previous_failures(self):
+        health = TargetHealth()
+        assert health.record_success("t1") == 0
+        health.record_failure("t1", 1000.0)
+        health.record_failure("t1", 1030.0)
+        assert health.allows("t1", 1030.0) is False
+        assert health.record_success("t1") == 2
+        assert health.allows("t1", 1030.0) is True
+        assert health.record_success("t1") == 0
+        assert health.snapshot() == {}
+
+    def test_worker_pauses_failed_target_but_keeps_others_moving(self, queue, clock):
+        sink = FakeSink()
+        sink.fail_times = 1
+        health = TargetHealth()
+        results = []
+        worker = DeliveryWorker(
+            queue,
+            sink,
+            health=health,
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5, 30, 120]},
+            clock=clock,
+            on_result=lambda job, ok, err: results.append((job.message_id, ok)),
+        )
+        a1 = queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="A1")])
+        queue.enqueue("c1:m2", "r1", GROUP, [RenderedMessage(text="A2")])
+        queue.enqueue("c1:m3", "r1", GROUP2, [RenderedMessage(text="B1")])
+
+        assert worker.run_once() is True  # A1 失败 → 目标 A 冷却 30 秒，A1 5 秒后重试
+        waiting = queue.get(a1.id)
+        assert waiting.status == "pending"
+        assert waiting.next_at == pytest.approx(1005.0)
+        assert health.allows(KEY_A, clock()) is False
+
+        # 目标 A 冷却中：A2 和到点的 A1 都先不发，B1 照发
+        assert worker.run_once() is True
+        assert [m.text.splitlines()[-1] for _, m in sink.sent] == ["B1"]
+        assert worker.run_once() is False  # 只剩目标 A 的任务，都在冷却
+        assert [j.message_id for j in queue.list("pending")] == ["c1:m1", "c1:m2"]
+
+        clock.advance(30)
+        assert worker.run_once() is True  # A1 重试成功（同目标按入队顺序，A2 排在后面）
+        assert [m.text.splitlines()[-1] for _, m in sink.sent] == ["B1", "A1"]
+        assert results == [("c1:m3", True), ("c1:m1", True)]
+        assert health.snapshot() == {}
+        assert worker.snapshot()["targets"] == {}
+
+    def test_recovery_callback_fires_after_success(self, queue, clock):
+        sink = FakeSink()
+        sink.fail_times = 1
+        recovered = []
+        worker = DeliveryWorker(
+            queue,
+            sink,
+            health=TargetHealth(),
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]},
+            clock=clock,
+            on_target_recovered=lambda target, failures: recovered.append((target.target_id, failures)),
+        )
+        queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="A1")])
+        worker.run_once()  # 失败 → 冷却
+        assert recovered == []
+        clock.advance(30)
+        worker.run_once()  # 成功 → 恢复
+        assert recovered == [("123", 1)]
+
+    def test_non_retryable_failure_does_not_pause_target(self, queue, clock):
+        sink = RaisingSink(SendError("找不到 QQ 平台", retryable=False))
+        health = TargetHealth()
+        worker = DeliveryWorker(
+            queue, sink, health=health, settings={"retry_max_attempts": 3}, clock=clock
+        )
+        queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="A1")])
+        queue.enqueue("c1:m2", "r1", GROUP, [RenderedMessage(text="A2")])
+        assert worker.run_once() is True
+        assert health.allows(KEY_A, clock()) is True
+        assert worker.run_once() is True  # 第二条照常尝试并各自记失败
+        assert sink.calls == 2
+        assert queue.counts()["failed"] == 2
+
+
+# ============================================================
+# 12. 拆条续发（一条消息拆成多条 QQ 消息时，不重发已成功的）
+# ============================================================
+
+
+class ChainContext:
+    """模拟 AstrBot Context：可以指定第几次发送开始一直失败。"""
+
+    def __init__(self, fail_from: int | None = None):
+        self.calls: list[list] = []
+        self.fail_from = fail_from
+        self.platform_manager = None
+
+    async def send_message(self, umo, chain):
+        self.calls.append(list(chain.chain))
+        if self.fail_from is not None and len(self.calls) >= self.fail_from:
+            raise RuntimeError("QQ 连接超时")
+        return True
+
+
+class TestPartialProgress:
+    def _long_message(self):
+        return RenderedMessage(
+            text="标题",
+            media=[
+                Media(type="image", url="https://i/1.jpg"),
+                Media(type="image", url="https://i/2.jpg"),
+                Media(type="image", url="https://i/3.jpg"),
+            ],
+        )
+
+    def test_send_reports_progress_and_resumes_without_duplicates(self, queue, clock):
+        from douyin_mover.delivery.sender import AstrBotQqSink
+
+        ctx = ChainContext(fail_from=2)  # 第一条成功，第二条开始失败
+        sink = AstrBotQqSink(ctx, max_media_per_batch=1)
+        worker = DeliveryWorker(
+            queue,
+            sink,
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5, 30, 120]},
+            clock=clock,
+        )
+        job = queue.enqueue("c1:m1", "r1", GROUP, [self._long_message()])
+        assert worker.run_once() is True
+        retried = queue.get(job.id)
+        assert retried.status == "pending"
+        assert retried.progress == 1  # 第 1 条已经发出去了
+        assert retried.last_error == "QQ 连接超时"
+        assert len(ctx.calls) == 2
+
+        ctx.fail_from = None
+        clock.advance(5)
+        assert worker.run_once() is True
+        assert queue.get(job.id) is None  # 发完删除
+        # 一共 3 条 QQ 消息（文字+第 1 张图、第 2 张、第 3 张）；第一次发 1 条成功 + 1 条失败，重试只补后 2 条
+        assert len(ctx.calls) == 4
+        unique = {
+            tuple(type(p).__name__ + str(getattr(p, "file", getattr(p, "text", ""))) for p in c)
+            for c in ctx.calls
+        }
+        assert len(unique) == 3  # 每条 QQ 消息只真正发成功一次，没有重发第 1 条
+        assert type(ctx.calls[0][0]).__name__ == "Plain"
+        assert ctx.calls[1][0].file == "https://i/2.jpg"  # 失败的那次
+        assert ctx.calls[2][0].file == "https://i/2.jpg"  # 重试从第 2 条接着发
+        assert ctx.calls[3][0].file == "https://i/3.jpg"
+
+    def test_progress_survives_restart(self, tmp_path, clock):
+        from douyin_mover.delivery.sender import AstrBotQqSink
+
+        s1 = Store(tmp_path / "state.db")
+        q1 = DeliveryQueue(s1, clock=clock)
+        ctx = ChainContext(fail_from=2)
+        worker1 = DeliveryWorker(
+            q1,
+            AstrBotQqSink(ctx, max_media_per_batch=1),
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]},
+            clock=clock,
+        )
+        job = q1.enqueue("c1:m1", "r1", GROUP, [self._long_message()])
+        worker1.run_once()
+        assert q1.get(job.id).progress == 1
+        s1.close()
+
+        s2 = Store(tmp_path / "state.db")
+        q2 = DeliveryQueue(s2, clock=clock)
+        ctx2 = ChainContext()
+        worker2 = DeliveryWorker(
+            q2,
+            AstrBotQqSink(ctx2, max_media_per_batch=1),
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]},
+            clock=clock,
+        )
+        clock.advance(5)
+        assert worker2.run_once() is True
+        assert len(ctx2.calls) == 2  # 只剩第 2、3 条
+        assert q2.counts()["pending"] == 0
+        s2.close()
+
+    def test_first_chunk_failure_keeps_progress_zero(self, queue, clock):
+        from douyin_mover.delivery.sender import AstrBotQqSink
+
+        ctx = ChainContext(fail_from=1)
+        worker = DeliveryWorker(
+            queue,
+            AstrBotQqSink(ctx, max_media_per_batch=1),
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]},
+            clock=clock,
+        )
+        job = queue.enqueue("c1:m1", "r1", GROUP, [self._long_message()])
+        worker.run_once()
+        retried = queue.get(job.id)
+        assert retried.progress == 0
+        assert len(ctx.calls) == 1
+
+    def test_start_passed_to_sink_that_supports_it(self, queue, clock):
+        sink = FakeSink()
+        worker = DeliveryWorker(
+            queue, sink, settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]}, clock=clock
+        )
+        job = queue.enqueue("c1:m1", "r1", GROUP, [RenderedMessage(text="hi")])
+        first = queue.claim_next(1000.0)
+        queue.mark_retry(job.id, "x", next_at=1000.0, now=1000.0, progress=2)
+        assert worker.run_once() is True
+        assert sink.starts == [2]
+        assert first is not None
+
+
+# ============================================================
+# 13. 限速桶回收 + 流水线告警闸门 / 恢复
+# ============================================================
+
+
+class TestLimiterPrune:
+    def test_idle_buckets_are_reclaimed(self):
+        limiter = policy.RateLimiter(global_per_min=0, per_target_per_min=1)
+        assert limiter.wait_time("t1", 1000.0) == 0.0
+        limiter.consume("t1")
+        assert limiter.prune_idle(1030.0) == 0  # 还没回满
+        assert limiter.prune_idle(1060.0) == 1  # 回满 → 和新建的桶一样，回收
+        assert limiter.buckets == {}
+
+    def test_unlimited_buckets_are_reclaimed_immediately(self):
+        limiter = policy.RateLimiter(global_per_min=0, per_target_per_min=0)
+        limiter.wait_time("t1", 1000.0)
+        assert "t1" in limiter.buckets
+        assert limiter.prune_idle(1000.0) == 1
+
+
+class TestPipelineAlertsAndRecovery:
+    def _build(self, store, clock, *, sink=None, settings=None, gate=True, activity=None):
+        queue = DeliveryQueue(store, clock=clock)
+        activity = activity or ActivityLog(store, clock=clock)
+        notifier = FakeNotifier()
+        alert_gate = AlertGate(store, notifier, cooldown_seconds=300, clock=clock) if gate else None
+        pipeline = Pipeline(
+            queue,
+            [make_route(targets=[GROUP])],
+            dedupe=DedupeWindow(store, 60, clock=clock),
+            activity=activity,
+            notifier=notifier if not gate else None,
+            alert_gate=alert_gate,
+            platform_name={"aiocqhttp": "NapCat"}.get,
+            clock=clock,
+        )
+        health = TargetHealth()
+        sink = sink or FakeSink()
+        worker = DeliveryWorker(
+            queue,
+            sink,
+            health=health,
+            settings=settings or {"retry_max_attempts": 1, "retry_backoff_seconds": [5]},
+            on_result=pipeline.on_delivery_result,
+            on_target_recovered=pipeline.on_target_recovered,
+            clock=clock,
+        )
+        return pipeline, worker, sink, queue, activity, notifier, health
+
+    def test_dead_letter_alert_storm_is_collapsed(self, store, clock):
+        sink = FakeSink()
+        sink.fail_times = 99
+        pipeline, worker, _, queue, activity, notifier, _ = self._build(store, clock, sink=sink)
+        for i in range(3):
+            pipeline.handle(make_msg(id=f"c1:m{i}"))
+        # 三条消息在 90 秒内先后进死信（各记一条失败活动；目标冷却 30 → 60 秒）
+        assert worker.run_once() is True  # t=1000，失败，目标冷却 30 秒
+        clock.advance(30)
+        assert worker.run_once() is True  # t=1030，失败，目标冷却 60 秒
+        clock.advance(60)
+        assert worker.run_once() is True  # t=1090，失败，目标冷却 120 秒
+        assert queue.counts()["failed"] == 3
+        assert len(activity.list(kind="failed")) == 3
+        assert len(notifier.notes) == 1  # 但只提醒一次
+        assert "有消息没发出去" in notifier.notes[0]
+
+        # 冷却期内继续失败（t=1210）：仍然只提醒一次
+        clock.advance(120)
+        pipeline.handle(make_msg(id="c1:m9"))
+        assert worker.run_once() is True
+        assert len(notifier.notes) == 1
+        assert len(activity.list(kind="failed")) == 4
+
+        # 告警冷却过了（t=1510）再失败：再次提醒
+        clock.advance(300)
+        pipeline.handle(make_msg(id="c1:m10"))
+        assert worker.run_once() is True
+        assert len(notifier.notes) == 2
+
+    def test_dead_letter_alert_cooldown_survives_restart(self, store, clock):
+        sink = FakeSink()
+        sink.fail_times = 99
+        pipeline, worker, _, _, _, notifier, _ = self._build(store, clock, sink=sink)
+        pipeline.handle(make_msg(id="c1:m1"))
+        worker.run_once()
+        assert len(notifier.notes) == 1
+
+        # 「重启」：新的流水线、同一个数据文件
+        pipeline2, worker2, _, _, activity2, notifier2, _ = self._build(store, clock, sink=sink)
+        pipeline2.handle(make_msg(id="c1:m2"))
+        worker2.run_once()
+        assert len(activity2.list(kind="failed")) == 2
+        assert notifier2.notes == []  # 冷却时间落盘了，重启不重复提醒
+        clock.advance(300)
+        pipeline2.handle(make_msg(id="c1:m3"))
+        worker2.run_once()
+        assert len(notifier2.notes) == 1
+
+    def test_target_recovery_recorded_and_alerts(self, store, clock):
+        sink = FakeSink()
+        sink.fail_times = 1  # 第 1 次失败，之后成功
+        pipeline, worker, _, queue, activity, notifier, health = self._build(
+            store,
+            clock,
+            sink=sink,
+            settings={"retry_max_attempts": 3, "retry_backoff_seconds": [5]},
+        )
+        pipeline.handle(make_msg(id="c1:m1"))
+        worker.run_once()  # 失败 → 重试 + 目标冷却 30 秒
+        assert notifier.notes == []
+        assert activity.list(kind="failed") == []
+        assert activity.list(kind="state") == []
+        clock.advance(30)
+        assert worker.run_once() is True  # 成功 → 恢复
+        states = activity.list(kind="state")
+        assert len(states) == 1
+        assert states[0]["summary"] == "发送到 NapCat · 群聊 · 123 已恢复正常（之前连续失败 1 次）"
+        assert states[0]["detail"] == {"target": KEY_A, "failures": 1}
+        assert len(notifier.notes) == 1
+        assert "发送已恢复正常" in notifier.notes[0]
+        assert "目标：NapCat · 群聊 · 123" in notifier.notes[0]
+        assert "之前连续失败 1 次" in notifier.notes[0]
+        assert activity.counters() == {"received": 1, "forwarded": 1, "failed": 0, "recovered": 0}
+        assert health.snapshot() == {}
+
+    def test_recovery_clears_dead_cooldown(self, store, clock):
+        sink = FakeSink()
+        sink.fail_times = 1
+        pipeline, worker, _, _, _, notifier, _ = self._build(
+            store,
+            clock,
+            sink=sink,
+            settings={"retry_max_attempts": 1, "retry_backoff_seconds": [5]},
+        )
+        # 第一条死信 → 提醒一次，进入冷却
+        pipeline.handle(make_msg(id="c1:m1"))
+        worker.run_once()
+        assert len(notifier.notes) == 1
+        # 30 秒后冷却结束，第二条成功 → 恢复提醒并清掉失败告警冷却
+        clock.advance(30)
+        pipeline.handle(make_msg(id="c1:m2"))
+        assert worker.run_once() is True
+        assert len(notifier.notes) == 2
+        assert "发送已恢复正常" in notifier.notes[1]
+        # 马上又失败：因为恢复过，立即再次提醒（不等 300 秒）
+        sink.fail_times = 1
+        pipeline.handle(make_msg(id="c1:m3"))
+        assert worker.run_once() is True
+        assert len(notifier.notes) == 3
+        assert "有消息没发出去" in notifier.notes[2]
+
+    def test_login_alert_cooldown_survives_restart_and_clears_on_online(self, store, clock):
+        pipeline, _, _, _, activity, notifier, _ = self._build(store, clock)
+        pipeline.on_status(SourceStatus(state="needs_login", nickname="搬运小号", last_error="登录已过期"))
+        assert len(notifier.notes) == 1
+        assert activity.list(kind="state")[0]["ok"] is False
+
+        # 重启（新的流水线实例）后又报登录失效：冷却内不重复提醒
+        pipeline2, _, _, _, activity2, notifier2, _ = self._build(store, clock)
+        pipeline2.on_status(SourceStatus(state="needs_login", nickname="搬运小号", last_error="登录已过期"))
+        assert notifier2.notes == []
+        assert len(activity2.list(kind="state")) == 2  # 活动照记，只是不重复提醒
+
+        # 重新上线会清掉登录告警冷却，下次再失效马上提醒
+        pipeline2.on_status(SourceStatus(state="online", nickname="搬运小号"))
+        pipeline2.on_status(SourceStatus(state="needs_login", nickname="搬运小号", last_error="登录已过期"))
+        assert len(notifier2.notes) == 1

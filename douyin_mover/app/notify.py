@@ -20,6 +20,7 @@ __all__ = [
     "AstrBotNotifier",
     "dead_letter_text",
     "needs_login_text",
+    "recovery_text",
     "target_text",
 ]
 
@@ -42,6 +43,17 @@ def dead_letter_text(job: DeliveryJob, error: str, *, platform_name: str = "") -
         f"发给：{target_text(job.target, platform_name)}\n"
         f"原因：{reason}\n"
         f"已尝试 {attempts} 次，不再重试。可在控制台「记录」里查看。"
+    )
+
+
+def recovery_text(target: TargetRef, failures: int, *, platform_name: str = "") -> str:
+    """之前连续发送失败的目标恢复正常的告警文字。"""
+    who = target_text(target, platform_name)
+    times = max(1, int(failures or 1))
+    return (
+        "「抖音消息搬运」发送已恢复正常\n"
+        f"目标：{who}\n"
+        f"之前连续失败 {times} 次，现在可以正常送达，之前排队的消息会继续发出。"
     )
 
 

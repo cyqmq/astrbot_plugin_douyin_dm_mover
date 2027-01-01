@@ -33,8 +33,9 @@ from ..core.model import (
 )
 from ..delivery.queue import DeliveryQueue
 from .activity import ActivityLog, recovery_detail
+from .alert_gate import AlertGate
 from .dedupe import DedupeWindow
-from .notify import dead_letter_text, needs_login_text, target_text
+from .notify import dead_letter_text, needs_login_text, recovery_text, target_text
 
 logger = logging.getLogger("douyin_mover.pipeline")
 
@@ -56,6 +57,7 @@ class Pipeline:
         dedupe: DedupeWindow | None = None,
         activity: ActivityLog | None = None,
         notifier: Any = None,
+        alert_gate: AlertGate | None = None,
         platform_name: Callable[[str], str] | None = None,
         on_enqueued: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.time,
@@ -66,6 +68,7 @@ class Pipeline:
         self._dedupe = dedupe
         self._activity = activity
         self._notifier = notifier
+        self._alert_gate = alert_gate
         self._platform_name = platform_name
         self._on_enqueued = on_enqueued
         self._clock = clock
@@ -132,7 +135,31 @@ class Pipeline:
             return
         detail["error"] = str(error or "")
         self._record("failed", False, f"发送失败（{target}）：{error}", detail)
-        self._alert(dead_letter_text(job, error, platform_name=self._platform_name_of(job.target)))
+        self._alert(
+            f"dead:{detail['target']}",
+            dead_letter_text(job, error, platform_name=self._platform_name_of(job.target)),
+        )
+
+    def on_target_recovered(self, target: TargetRef, failures: int) -> None:
+        """某个目标从连续失败中恢复：记一条「状态变化」，清掉失败告警的冷却并发一条恢复提醒。"""
+        key = policy.target_key(target)
+        text = self._target_text(target)
+        self._record(
+            "state",
+            True,
+            f"发送到 {text} 已恢复正常（之前连续失败 {max(1, int(failures or 1))} 次）",
+            {"target": key, "failures": int(failures or 0)},
+        )
+        if self._alert_gate is not None:
+            try:
+                self._alert_gate.clear(f"dead:{key}")
+            except Exception:
+                logger.warning("[douyin_mover] 清理告警冷却失败", exc_info=True)
+        self._alert(
+            f"dead:{key}",
+            recovery_text(target, failures, platform_name=self._platform_name_of(target)),
+            bypass=True,
+        )
 
     def on_status(self, status: SourceStatus) -> None:
         """来源状态变化：记一条「状态变化」；变成「需要重新登录」时告警一次。"""
@@ -158,7 +185,12 @@ class Pipeline:
             },
         )
         if status.state == "needs_login" and prev != "needs_login":
-            self._alert(needs_login_text(status))
+            self._alert("login", needs_login_text(status))
+        elif status.state != "needs_login" and prev == "needs_login" and self._alert_gate is not None:
+            try:
+                self._alert_gate.clear("login")
+            except Exception:
+                logger.warning("[douyin_mover] 清理告警冷却失败", exc_info=True)
 
     def on_recovered(self, report: RecoveryReport) -> None:
         """断线补拉报告：只记录并分析原因（补回的消息不转发）。"""
@@ -197,7 +229,15 @@ class Pipeline:
         except Exception:
             logger.warning("[douyin_mover] 写活动记录失败", exc_info=True)
 
-    def _alert(self, text: str) -> None:
+    def _alert(self, key: str, text: str, *, bypass: bool = False) -> None:
+        """发一条告警；配了告警闸门就按冷却来（同一类问题短时间内只提醒一次）。"""
+        gate = self._alert_gate
+        if gate is not None:
+            try:
+                gate.send(key, text, bypass=bypass)
+            except Exception:
+                logger.warning("[douyin_mover] 发送告警失败", exc_info=True)
+            return
         notifier = self._notifier
         if notifier is None:
             return

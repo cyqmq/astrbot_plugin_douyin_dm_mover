@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS kv (
@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     next_at REAL NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_next ON jobs(status, next_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_message_target ON jobs(message_id, target_key);
@@ -80,11 +81,18 @@ class Store:
                     f"数据文件版本 {row['value']} 比当前程序支持的版本 {SCHEMA_VERSION} 新，请升级插件"
                 )
             elif _to_int(row["value"]) < SCHEMA_VERSION:
-                # 旧版本数据文件：2.0 的表结构只增不改，上面的建表语句已补齐缺的表，这里只更新版本号
+                # 旧版本数据文件：上面的建表语句已补齐缺的表，这里补旧表新增的列并更新版本号
+                self._add_missing_columns()
                 self._conn.execute(
                     "UPDATE kv SET value = ? WHERE key = 'schema_version'",
                     (str(SCHEMA_VERSION),),
                 )
+
+    def _add_missing_columns(self) -> None:
+        """给旧版本数据文件补上后来新增的列（只加不改，已有数据不动）。"""
+        columns = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "progress" not in columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:

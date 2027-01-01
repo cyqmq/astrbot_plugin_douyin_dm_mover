@@ -57,6 +57,7 @@ def _payload_from_json(raw: Any) -> list[RenderedMessage]:
 
 
 def _row_to_job(row: Mapping[str, Any]) -> DeliveryJob:
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return DeliveryJob(
         id=str(row["id"]),
         message_id=str(row["message_id"]),
@@ -68,6 +69,7 @@ def _row_to_job(row: Mapping[str, Any]) -> DeliveryJob:
         next_at=float(row["next_at"]),
         last_error=str(row["last_error"]),
         created_at=float(row["created_at"]),
+        progress=int(row["progress"]) if "progress" in keys and row["progress"] is not None else 0,
     )
 
 
@@ -114,8 +116,8 @@ class DeliveryQueue:
                 return None
             conn.execute(
                 "INSERT INTO jobs (id, message_id, route_id, target_key, target_json, payload_json, "
-                "status, attempts, next_at, last_error, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, attempts, next_at, last_error, created_at, updated_at, progress) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job.id,
                     job.message_id,
@@ -129,6 +131,7 @@ class DeliveryQueue:
                     job.last_error,
                     job.created_at,
                     now,
+                    job.progress,
                 ),
             )
         return job
@@ -172,13 +175,31 @@ class DeliveryQueue:
         """发送成功：删除任务（已送达，不再保留）。"""
         self._store.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def mark_retry(self, job_id: str, error: str, *, next_at: float, now: float | None = None) -> DeliveryJob | None:
-        """这次失败但还能重试：放回待发，定好下次尝试时间，保留失败原因。"""
+    def mark_retry(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        next_at: float,
+        now: float | None = None,
+        progress: int | None = None,
+    ) -> DeliveryJob | None:
+        """这次失败但还能重试：放回待发，定好下次尝试时间，保留失败原因。
+
+        progress 不为 None 时记下「已经发出几条」，重试从下一条接着发，不重发已成功的。
+        """
         now = float(self._clock() if now is None else now)
-        self._store.execute(
-            "UPDATE jobs SET status = 'pending', next_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-            (float(next_at), str(error or ""), now, job_id),
-        )
+        if progress is None:
+            self._store.execute(
+                "UPDATE jobs SET status = 'pending', next_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                (float(next_at), str(error or ""), now, job_id),
+            )
+        else:
+            self._store.execute(
+                "UPDATE jobs SET status = 'pending', next_at = ?, last_error = ?, progress = ?, updated_at = ? "
+                "WHERE id = ?",
+                (float(next_at), str(error or ""), max(0, int(progress)), now, job_id),
+            )
         return self.get(job_id)
 
     def mark_failed(self, job_id: str, error: str, *, now: float | None = None) -> DeliveryJob | None:

@@ -15,9 +15,11 @@ class SendError(Exception):
     投递层直接记为失败并告警，不浪费重试次数。
     """
 
-    def __init__(self, message: str = "", retryable: bool = True):
+    def __init__(self, message: str = "", retryable: bool = True, progress: int | None = None):
         super().__init__(message)
         self.retryable = retryable
+        # 一条消息拆成多条 QQ 消息发时：失败前已经成功发出几条（None = 不知道 / 没发出去）
+        self.progress = progress
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,6 @@ class PlatformInfo:
 class QqSink(Protocol):
     """QQ 发送端：把一条渲染好的消息发到指定目标。"""
 
-    def send(self, target: TargetRef, message: RenderedMessage) -> None: ...
+    def send(self, target: TargetRef, message: RenderedMessage, *, start: int = 0) -> None: ...
 
     def platforms(self) -> list[PlatformInfo]: ...

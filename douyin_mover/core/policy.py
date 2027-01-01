@@ -81,6 +81,13 @@ class TokenBucket:
         self.capacity = float(self.per_minute)
         self.tokens = min(self.tokens, self.capacity)
 
+    def idle(self, now: float) -> bool:
+        """桶是不是闲置了：没在限速，或者令牌已经回满（回满的桶和新建的桶一模一样，可以回收）。"""
+        if self.per_minute <= 0:
+            return True
+        self._refill(now)
+        return self.tokens >= self.capacity
+
 
 class RateLimiter:
     """全局限流 + 每目标限流；两个桶都够才放行。
@@ -102,6 +109,13 @@ class RateLimiter:
     def forget_target(self, key: str) -> None:
         """目标被删除后释放它的桶，避免长期运行后字典无限增长。"""
         self.buckets.pop(key, None)
+
+    def prune_idle(self, now: float) -> int:
+        """回收闲置的目标桶（长期运行后目标桶不会无限增长），返回回收了几个。"""
+        stale = [key for key, bucket in self.buckets.items() if bucket.idle(now)]
+        for key in stale:
+            self.buckets.pop(key, None)
+        return len(stale)
 
     def _bucket(self, key: str) -> TokenBucket:
         bucket = self.buckets.get(key)

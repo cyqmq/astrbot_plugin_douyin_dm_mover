@@ -145,21 +145,31 @@ class AstrBotQqSink:
             return _OFFICIAL_MEDIA_PER_MESSAGE
         return self._max_media_per_batch
 
-    def send(self, target: TargetRef, message: RenderedMessage) -> None:
+    def send(self, target: TargetRef, message: RenderedMessage, *, start: int = 0) -> int:
+        """把一条排版结果发出去，返回一共拆成了几条 QQ 消息。
+
+        start：从第几条开始发（上一次已经发出去几条）。一条消息被拆成多条 QQ 消息时，
+        中途失败只记下已发成功几条，重试时从下一条接着发，不重发已经发出去的。
+        """
         umo = umo_of(target)
         per_message = self.media_per_message(target)
-        for chain in self.build_chains(message, media_per_message=per_message):
+        chains = self.build_chains(message, media_per_message=per_message)
+        begin = max(0, int(start or 0))
+        for index in range(begin, len(chains)):
+            chain = chains[index]
             coro = self._context.send_message(umo, chain)
             try:
                 result = run_awaitable(coro, self._submit)
             except Exception as exc:
                 text = str(exc).strip() or type(exc).__name__
-                raise SendError(text) from exc
+                raise SendError(text, progress=index if index > begin else None) from exc
             if result is False:
                 raise SendError(
                     f"找不到 QQ 平台「{target.adapter_id}」，请检查 AstrBot 里的平台配置",
                     retryable=False,
+                    progress=index if index > begin else None,
                 )
+        return len(chains)
 
     def build_chains(self, message: RenderedMessage, *, media_per_message: int | None = None) -> list[Any]:
         """一条排版结果 → 若干条 QQ 消息（没有内容可发时抛不可重试的 SendError）。"""

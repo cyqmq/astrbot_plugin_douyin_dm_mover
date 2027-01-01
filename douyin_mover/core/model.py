@@ -234,6 +234,7 @@ class DeliveryJob:
     next_at: float = 0.0
     last_error: str = ""
     created_at: float = field(default_factory=time.time)
+    progress: int = 0  # 这条消息拆成多条 QQ 消息发时，已经发出去几条（重试从下一条接着发，不重发已成功的）
 
 
 # ============================================================

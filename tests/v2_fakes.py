@@ -75,13 +75,15 @@ class FakeSink:
 
     def __init__(self, platforms: list[PlatformInfo] | None = None):
         self.sent: list[tuple[TargetRef, RenderedMessage]] = []
+        self.starts: list[int] = []
         self.fail_times = 0
         self._platforms = platforms or [PlatformInfo(id="aiocqhttp", name="NapCat", type="aiocqhttp")]
 
-    def send(self, target: TargetRef, message: RenderedMessage) -> None:
+    def send(self, target: TargetRef, message: RenderedMessage, *, start: int = 0) -> None:
         if self.fail_times > 0:
             self.fail_times -= 1
             raise SendError("模拟发送失败")
+        self.starts.append(int(start))
         self.sent.append((target, message))
 
     def platforms(self) -> list[PlatformInfo]:
