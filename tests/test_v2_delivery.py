@@ -24,7 +24,7 @@ from douyin_mover.core.model import (
 )
 from douyin_mover.delivery.ports import PlatformInfo, QqSink, SendError
 from douyin_mover.delivery.queue import DeliveryQueue
-from douyin_mover.delivery.sender import AstrBotQqSink, platform_infos, umo_of
+from douyin_mover.delivery.sender import AstrBotQqSink, platform_infos, split_text, umo_of
 from douyin_mover.delivery.worker import DeliveryWorker, error_text
 from douyin_mover.store import Store
 from tests.v2_fakes import FakeSink, FakeSource
@@ -364,17 +364,21 @@ class TestWorker:
 
 
 class SinkContext:
-    """模拟 AstrBot Context：记录 send_message 调用，可注入失败。"""
+    """模拟 AstrBot Context：记录 send_message 调用，可注入失败或「找不到平台」。"""
 
     def __init__(self):
         self.sent: list[tuple[str, object]] = []
         self.fail_with: Exception | None = None
+        self.not_found = False
         self.platform_manager = None
 
     async def send_message(self, umo, chain):
         if self.fail_with is not None:
             raise self.fail_with
+        if self.not_found:
+            return False
         self.sent.append((umo, chain))
+        return True
 
 
 class TestAstrBotSink:
@@ -509,6 +513,97 @@ class TestAstrBotSink:
 
         ctx.platform_manager = types.SimpleNamespace(get_insts=boom)
         assert platform_infos(ctx) == []
+
+    def test_platform_not_found_returning_false_is_failure(self):
+        ctx = SinkContext()
+        ctx.not_found = True
+        sink = AstrBotQqSink(ctx)
+        with pytest.raises(SendError) as ei:
+            sink.send(GROUP, RenderedMessage(text="hi"))
+        assert ei.value.retryable is False
+        assert "找不到 QQ 平台「aiocqhttp」" in str(ei.value)
+        assert ctx.sent == []
+
+    def test_qq_official_splits_one_media_per_message(self):
+        ctx = SinkContext()
+        ctx.platform_manager = types.SimpleNamespace(
+            get_insts=lambda: [
+                types.SimpleNamespace(metadata={"id": "aiocqhttp", "type": "qq_official", "name": "官方机器人"})
+            ]
+        )
+        sink = AstrBotQqSink(ctx, max_media_per_batch=9)
+        msg = RenderedMessage(
+            text="标题",
+            media=[
+                Media(type="image", url="https://i/1.jpg"),
+                Media(type="image", url="https://i/2.jpg"),
+                Media(type="video", url="https://v/1.mp4"),
+            ],
+        )
+        assert sink.media_per_message(GROUP) == 1
+        sink.send(GROUP, msg)
+        assert len(ctx.sent) == 3
+        first = ctx.sent[0][1].chain
+        assert [type(p).__name__ for p in first] == ["Plain", "Image"]
+        assert first[0].text == "标题"
+        assert first[1].file == "https://i/1.jpg"
+        assert [type(p).__name__ for p in ctx.sent[1][1].chain] == ["Image"]
+        assert ctx.sent[1][1].chain[0].file == "https://i/2.jpg"
+        assert [type(p).__name__ for p in ctx.sent[2][1].chain] == ["Video"]
+        assert all(umo == "aiocqhttp:GroupMessage:123" for umo, _ in ctx.sent)
+
+    def test_qq_official_detected_by_adapter_id_without_platform_manager(self):
+        ctx = SinkContext()
+        official = TargetRef(adapter_id="qq_official", kind="group", target_id="abc")
+        sink = AstrBotQqSink(ctx, max_media_per_batch=9)
+        assert sink.media_per_message(official) == 1
+        msg = RenderedMessage(
+            text="hi",
+            media=[Media(type="image", url="https://i/1.jpg"), Media(type="image", url="https://i/2.jpg")],
+        )
+        sink.send(official, msg)
+        assert [len(c.chain) for _, c in ctx.sent] == [2, 1]
+        assert ctx.sent[0][0] == "qq_official:GroupMessage:abc"
+
+    def test_qq_official_full_type_is_treated_as_official(self):
+        ctx = SinkContext()
+        ctx.platform_manager = types.SimpleNamespace(
+            get_insts=lambda: [types.SimpleNamespace(metadata={"id": "my_qq", "type": "qq_official_full", "name": ""})]
+        )
+        sink = AstrBotQqSink(ctx, max_media_per_batch=9)
+        assert sink.media_per_message(TargetRef(adapter_id="my_qq", kind="group", target_id="1")) == 1
+
+    def test_napcat_keeps_batch_limit(self):
+        ctx = SinkContext()
+        ctx.platform_manager = types.SimpleNamespace(
+            get_insts=lambda: [types.SimpleNamespace(metadata={"id": "aiocqhttp", "type": "aiocqhttp", "name": "NapCat"})]
+        )
+        sink = AstrBotQqSink(ctx, max_media_per_batch=4)
+        assert sink.media_per_message(GROUP) == 4
+
+    def test_long_text_split_by_lines_and_media_attached_to_first(self):
+        ctx = SinkContext()
+        sink = AstrBotQqSink(ctx, max_text_per_message=10, max_media_per_batch=9)
+        msg = RenderedMessage(
+            text="第一行\n第二行\n第三行很长很长",
+            media=[Media(type="image", url="https://i/1.jpg"), Media(type="image", url="https://i/2.jpg")],
+        )
+        sink.send(GROUP, msg)
+        chains = [c.chain for _, c in ctx.sent]
+        assert len(chains) == 2
+        assert [type(p).__name__ for p in chains[0]] == ["Plain", "Image", "Image"]
+        assert chains[0][0].text == "第一行\n第二行"
+        assert [p.text for c in chains[1:] for p in c] == ["第三行很长很长"]
+        rejoined = "\n".join([chains[0][0].text] + [p.text for c in chains[1:] for p in c])
+        assert rejoined.replace("\n", "") == "第一行第二行第三行很长很长"
+
+    def test_split_text_edges(self):
+        assert split_text("", 10) == []
+        assert split_text("short", 10) == ["short"]
+        assert split_text("abcdefghijklmn", 5) == ["abcde", "fghij", "klmn"]
+        assert split_text("a\nb\nc", 3) == ["a\nb", "c"]
+        assert split_text("a\n\nb", 3) == ["a\n", "b"]
+        assert split_text("a\nb", 0) == ["a\nb"]
 
 
 # ============================================================
