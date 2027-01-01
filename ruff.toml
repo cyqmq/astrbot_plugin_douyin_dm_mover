@@ -32,6 +32,9 @@ extend-ignore = []
 "dyf_gateway/subprocess_gateway.py" = ["BLE001", "S110"]
 "dyf_gateway/__init__.py" = ["BLE001"]
 "main.py" = ["BLE001"]
+# 2.0 抖音适配器：网络/后台线程循环必须吞掉异常以维持连接；协议与登录模块为移植代码
+"douyin_mover/douyin/*.py" = ["BLE001", "S110", "S112"]
+"douyin_mover/douyin/alemonjs/*.py" = ["BLE001", "S110", "S112"]
 # 测试代码：允许 assert / 宽异常捕获等测试惯用写法
 "tests/**/*.py" = ["ALL"]
 
