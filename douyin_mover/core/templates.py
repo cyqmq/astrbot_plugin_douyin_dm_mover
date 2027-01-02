@@ -149,7 +149,7 @@ PRESETS: list[dict[str, Any]] = [
     },
     {
         "id": "video_card",
-        "name": "视频分享卡",
+        "name": "视频卡片（封面+链接）",
         "description": "封面图 + 标题 + 描述 + 链接 + 打开视频按钮",
         "blocks": [
             {"id": "b_image", "type": "image", "source": "media", "url": ""},

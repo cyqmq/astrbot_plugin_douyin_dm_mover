@@ -138,7 +138,17 @@ const reconcile = computed(() => {
   const failed = Number(t.failed || 0)
   const mediaFailed = Number(t.media_failed || 0)
   const inFlight = Math.max(0, received - skipped - forwarded - partial - failed - mediaFailed)
-  return { received, skipped, forwarded, partial, failed, mediaFailed, inFlight, recovered: Number(t.recovered || 0) }
+  return {
+    received,
+    skipped,
+    forwarded,
+    partial,
+    failed,
+    mediaFailed,
+    inFlight,
+    recovered: Number(t.recovered || 0),
+    abandoned: Number(t.abandoned || 0),
+  }
 })
 
 // 待处理事项按类型计数：发送失败、媒体下载失败、登录失效分开显示
@@ -157,7 +167,8 @@ const METRIC_ITEMS = [
   { key: 'received', label: '收到', tone: 'info' },
   { key: 'forwarded', label: '已送达', tone: 'ok' },
   { key: 'partial', label: '部分成功', tone: 'warn' },
-  { key: 'failed', label: '发送失败', tone: 'bad' },
+  { key: 'failed', label: '发送失败', tone: 'bad', note: '只算今天新失败的' },
+  { key: 'abandoned', label: '已放弃待处理', tone: 'warn', note: '此刻数量，不计入发送失败' },
   { key: 'media_failed', label: '媒体下载失败', tone: 'warn', note: '单列，不算在发送失败里' },
   { key: 'skipped', label: '已跳过', tone: 'muted' },
   { key: 'recovered', label: '断线补回', tone: 'warn', note: '仅记录，不转发' },
@@ -191,6 +202,11 @@ const metricDetail = computed(() => {
     rows.push({ label: '没有可发送的内容', value: cur.skipped_empty || 0 })
   } else if (key === 'failed') {
     rows.push({ label: '其中已忽略（不再提醒，仍算失败）', value: cur.ignored || 0 })
+    rows.push({ label: '已放弃、还没处理的（此刻在待处理里，不计入这里）', value: cur.abandoned || 0 })
+  } else if (key === 'abandoned') {
+    rows.push({ label: '此刻还留在首页「待处理事项」里的已放弃发送失败', value: cur.abandoned || 0 })
+    rows.push({ label: '其中已忽略（不再提醒，不再出现在待处理里）', value: cur.ignored || 0 })
+    rows.push({ label: '今天新失败并计入「发送失败」的消息', value: cur.failed || 0 })
   } else if (key === 'received') {
     rows.push({ label: '其中已跳过', value: cur.skipped || 0 })
     rows.push({ label: '其中已送达', value: cur.forwarded || 0 })
@@ -207,7 +223,10 @@ const metricDetail = computed(() => {
 
 const metricNote = computed(() => {
   if (openMetric.value === 'failed') {
-    return '「发送失败」只算消息本身没发出去；媒体下载失败单列在「媒体下载失败」，登录失效不算在指标里、只出现在「待处理事项」中。'
+    return '「发送失败」只算当天新失败、消息本身没发出去的消息（已忽略的仍算在内）；之前还没处理的「已放弃」在首页待处理事项里单独列出，不计入今日「发送失败」。媒体下载失败单列在「媒体下载失败」，登录失效不算在指标里、只出现在「待处理事项」中。'
+  }
+  if (openMetric.value === 'abandoned') {
+    return '「已放弃待处理」是此刻还留在首页待处理里的发送失败（含今天以前失败的），重试成功或忽略后就会减少；它是此刻数量，不计入「发送失败」，只有当天新失败的消息才计入今日「发送失败」。'
   }
   if (openMetric.value === 'media_failed') {
     return '媒体下载失败的消息没能发送出去，单独计数、不算在「发送失败」里；处理进度看上方「待处理事项」，点「查看关联记录」可看原消息、会话、媒体序号和失败原因。'
@@ -227,7 +246,8 @@ function toggleMetric(key) {
 
 // 首页「查看全部」：带上当前选中的指标作为记录筛选（例如点了「发送失败」再看全部，就直接筛出发送失败）
 function goRecords() {
-  const kind = METRIC_ITEMS.some((x) => x.key === openMetric.value) ? openMetric.value : ''
+  let kind = METRIC_ITEMS.some((x) => x.key === openMetric.value) ? openMetric.value : ''
+  if (kind === 'abandoned') kind = 'failed'
   goPage('records', { recordsTab: 'activity', recordsKind: kind })
 }
 
@@ -357,7 +377,7 @@ watch(
         <div class="card-head pending-head">
           <div>
             <h2>待处理事项 <span class="badge b-warn">{{ pendingItems.length }}</span></h2>
-            <p class="card-sub">{{ pendingBreakdown }}。发送失败、媒体下载失败、登录失效分开列；处理完就不再显示。</p>
+            <p class="card-sub">{{ pendingBreakdown }}。发送失败、媒体下载失败、登录失效分开列；「已放弃」的发送失败会一直留在这里，直到重试成功或忽略，不计入「今日发送失败」；处理完就不再显示。</p>
           </div>
           <div v-if="retryableCount" class="pending-actions">
             <template v-if="confirmAll">
@@ -404,7 +424,7 @@ watch(
           </li>
         </ol>
         <p class="hint flow-check">
-          对账：收到 {{ reconcile.received }} = 跳过 {{ reconcile.skipped }} + 已送达 {{ reconcile.forwarded }} + 部分成功 {{ reconcile.partial }} + 发送失败 {{ reconcile.failed }} + 媒体下载失败 {{ reconcile.mediaFailed }}<template v-if="reconcile.inFlight"> + 待出结果 {{ reconcile.inFlight }}</template>。断线补回 {{ reconcile.recovered }} 条只记录、不转发，不计入「收到」；媒体下载失败单列，不算在发送失败里。
+          对账：收到 {{ reconcile.received }} = 跳过 {{ reconcile.skipped }} + 已送达 {{ reconcile.forwarded }} + 部分成功 {{ reconcile.partial }} + 发送失败 {{ reconcile.failed }} + 媒体下载失败 {{ reconcile.mediaFailed }}<template v-if="reconcile.inFlight"> + 待出结果 {{ reconcile.inFlight }}</template>。断线补回 {{ reconcile.recovered }} 条只记录、不转发，不计入「收到」；媒体下载失败单列，不算在发送失败里；已放弃待处理 {{ reconcile.abandoned }} 条单独列在待处理里（可能是今天以前失败的），不计入今日发送失败。
         </p>
       </section>
 

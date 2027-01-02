@@ -89,9 +89,10 @@ METRIC_DEFINITIONS = {
     "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只统计当天新失败的，之前还没处理的「已放弃」在首页待处理里单独列出，不计入今日失败；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
     "media_failed": "媒体下载失败、没能发送的消息（单列，不算在「发送失败」里；处理进度见首页「待处理事项」，记录里可按「媒体失败」筛选）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
+    "abandoned": "此刻还没处理的「已放弃」发送失败（含今天以前失败的；在首页待处理里单独列出，不计入今日「发送失败」，这是此刻数量，不是今日累计）",
     "recovered": "断线补回的消息，只记录不转发（不计入收到）",
     "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
     "skipped_duplicate": "重复消息，已跳过",
@@ -124,7 +125,7 @@ PRESETS_FALLBACK = [
     },
     {
         "id": "video_card",
-        "name": "视频分享卡",
+        "name": "视频卡片（封面+链接）",
         "description": "封面图 + 标题 + 描述 + 链接 + 打开视频按钮",
         "blocks": [
             {"id": "b_image", "type": "image", "source": "media", "url": ""},
@@ -202,6 +203,7 @@ def _zero_metrics() -> dict:
         "failed": 0,
         "media_failed": 0,
         "ignored": 0,
+        "abandoned": 0,
         "recovered": 0,
         "skipped": 0,
         "skipped_duplicate": 0,
@@ -522,7 +524,7 @@ def initial_state() -> dict:
     }
     templates = [_default_template_dict()]
     for tid, preset_id, name in (
-        ("tpl_video", "video_card", "视频分享卡"),
+        ("tpl_video", "video_card", "视频卡片（封面+链接）"),
         ("tpl_group", "group_card", "群消息卡"),
     ):
         tpl = _template_from_preset(preset_id, name, tid, now)
@@ -899,9 +901,16 @@ class MockState:
         retrying = int(self.state["queue"].get("retrying", 0))
         today["retrying"] = retrying
         total["retrying"] = retrying
+        # 已放弃、还没处理（未忽略）的发送失败：此刻数量（可能不是今天失败的，不计入今日「发送失败」）
+        abandoned = sum(
+            1
+            for it in self.state["pending"]
+            if it.get("type") == "send_failed" and it.get("status") == "failed"
+        )
         for d in (today, total):
             d["skipped"] = d.get("skipped_duplicate", 0) + d.get("skipped_no_rule", 0) + d.get("skipped_empty", 0)
             d["matched"] = max(0, int(d.get("received", 0)) - int(d.get("skipped", 0)))
+            d["abandoned"] = abandoned
         return {"day": _day_key(now), "today": today, "total": total, "definitions": dict(METRIC_DEFINITIONS)}
 
     def _worker_running(self) -> bool:
@@ -1685,7 +1694,8 @@ class MockState:
         with self.lock:
             self._tick()
             items = self.state["events"]
-        counts: dict[str, int] = {}
+        kinds = ("received", "forwarded", "failed", "media_failed", "recovered", "state", "skipped", "ignored")
+        counts: dict[str, int] = {k: 0 for k in kinds}
         for e in items:
             k = str(e.get("kind") or "")
             counts[k] = counts.get(k, 0) + 1
@@ -1698,7 +1708,8 @@ class MockState:
             if q and q not in e["summary"].lower():
                 continue
             out.append(copy.deepcopy(e))
-        return {"ok": True, "events": out[:limit], "counts": counts}
+        # 每条记录只有一个类型：各类型之和 = total = 全部（筛选胶囊一定加得平）
+        return {"ok": True, "events": out[:limit], "counts": counts, "total": sum(counts.values())}
 
     def logs(self, query: dict) -> dict:
         level = (query.get("level") or "").strip().upper()

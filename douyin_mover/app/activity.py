@@ -222,3 +222,8 @@ class ActivityLog:
     def count(self) -> int:
         rows = self._store.query("SELECT COUNT(*) AS n FROM activity")
         return int(rows[0]["n"]) if rows else 0
+
+    def kind_counts(self) -> dict[str, int]:
+        """各类型活动记录条数（整张表，不受筛选和条数上限影响）；每条记录只属于一个类型，合计 = count()。"""
+        rows = self._store.query("SELECT kind, COUNT(*) AS n FROM activity GROUP BY kind")
+        return {str(r["kind"]): int(r["n"]) for r in rows}

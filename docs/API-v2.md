@@ -202,7 +202,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
   ],
   "presets": [
     { "id": "group_card", "name": "群消息卡", "description": "…", "blocks": [...] },
-    { "id": "video_card", "name": "视频分享卡", "description": "…", "blocks": [...] },
+    { "id": "video_card", "name": "视频卡片（封面+链接）", "description": "…", "blocks": [...] },
     { "id": "text_alert", "name": "纯文本提醒", "description": "…", "blocks": [...] }
   ],
   "placeholders": [
@@ -438,7 +438,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 {
   "ok": true,
   "day": "2027-01-02",
-  "today": { "received": 3, "matched": 2, "forwarded": 1, "partial": 0, "failed": 1, "media_failed": 0, "ignored": 0, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
+  "today": { "received": 3, "matched": 2, "forwarded": 1, "partial": 0, "failed": 1, "media_failed": 0, "ignored": 0, "abandoned": 1, "recovered": 2, "skipped": 1, "skipped_duplicate": 1, "skipped_no_rule": 0, "skipped_empty": 0, "retrying": 0 },
   "total": { "...": "同 today，累计" },
   "definitions": { "received": "实时收到的消息（不含断线补回）…", "...": "每个指标的中文口径" }
 }
@@ -452,9 +452,10 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 | `matched` | 命中规则并生成发送任务的消息（`received − skipped`，即流程里「命中规则 / 排版并排队」的条数） |
 | `forwarded` | 消息级：所有目标都发送成功的消息（界面叫「已送达」） |
 | `partial` | 消息级：部分目标成功、部分失败的消息（单独计，不算 `forwarded`） |
-| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内）；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里 |
+| `failed` | 消息级：所有目标都发送失败的消息（已忽略的也算在内）；**只统计当天新失败的**（按结算时间算），之前还没处理的「已放弃」不计入今日失败（见 `abandoned`）；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里 |
 | `media_failed` | 消息级：媒体下载失败、没能发送的消息（**单列**，不算在 `failed` 里）；媒体下载失败问题第一次入库时累加，处理进度见 `GET pending`，活动记录里对应 `media_failed`（界面筛选叫「媒体失败」） |
 | `ignored` | 已忽略的发送失败（仍算失败，不再提醒；今日按忽略时间算） |
+| `abandoned` | 此刻还没处理（未忽略）的「已放弃」发送失败任务数（含今天以前失败的；`today` 与 `total` 都等于当前值，不是累计，也**不计入** `failed`） |
 | `recovered` | 断线补回的消息，只记录不转发（单列，不计入 `received`） |
 | `skipped` | 未转发并跳过的消息 = `skipped_duplicate` + `skipped_no_rule` + `skipped_empty` |
 | `skipped_duplicate` | 重复消息（去重窗口内），已跳过 |
@@ -465,6 +466,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 - 时间戳存 UTC；`today` 按服务器本地日期派生（本地 0 点重置），`total` 累计不重置。
 - 重试成功后消息级结果会修正（例如 `failed` → `forwarded`），计数随之加减；`ignored` 是单列，不影响 `failed`。
 - 对账：`收到 = 已跳过 + 已送达 + 部分成功 + 发送失败 + 媒体下载失败`（有还在排队 / 等待重试的消息时，差额就是「待出结果」）；媒体下载失败单列，不算在发送失败里。界面首页的流程条、对账行和指标卡都按这个公式显示。
+- 首页待处理里的「已放弃」发送失败与 `failed` 口径不同：`failed` 是「今天新失败的消息数」，`abandoned` 是「此刻还留在待处理里的已放弃任务数」（可能来自昨天或更早）。首页「发送失败」指标卡注明「只算今天新失败的」，并单列一张「已放弃待处理」卡片说明它不计入发送失败；重试成功或忽略后 `abandoned` 减少，`failed` 只在当天结算时加减。
 - 旧口径：`queue.record_outcome` 记录每条「消息 × 目标」的结果，一条消息的所有目标都有最终结果后结算一次（`forwarded` / `partial` / `failed`），结果变化时返回（之前，现在）供计数做加减。
 
 ---
@@ -509,6 +511,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 {
   "ok": true,
   "counts": { "received": 1, "forwarded": 2, "failed": 2, "media_failed": 1, "skipped": 2, "recovered": 1, "ignored": 1, "state": 1 },
+  "total": 11,
   "events": [
     {
       "ts": 1767250300,
@@ -541,7 +544,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 }
 ```
 
-`counts`：各 `kind` 的全量条数（最多按最近 500 条活动统计），不受 `kind` / `q` / `ok` 筛选影响；界面筛选胶囊上的数字用它（「全部」= 各项之和）。
+`counts`：各 `kind` 的条数（整张活动表 `GROUP BY kind` 统计，8 个类型都返回，没有的为 0），不受 `kind` / `q` / `ok` 筛选影响；`total` = 各类型之和 = 全部记录数。每条活动记录只有一个 `kind`（收到并排队 / 已送达 / 发送失败 / 媒体下载失败 / 已忽略 / 断线补回 / 状态变化 / 已跳过），所以界面筛选胶囊上的数字一定加得平：「全部」用 `total`，各类型用 `counts[kind]`（界面把 `received` 叫「收到并排队」，表示只算「收到消息、已加入发送队列」这类记录，之后的结果是另一条记录）。
 
 活动事件（`kind` / `kind_text`）与 `detail` 字段（界面按需展示，没有的不显示）：
 

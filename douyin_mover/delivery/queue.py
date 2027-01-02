@@ -326,6 +326,14 @@ class DeliveryQueue:
         )
         return int(rows[0]["n"]) if rows else 0
 
+    def failed_count(self, *, include_ignored: bool = False) -> int:
+        """最终失败的任务数（此刻数量，不按天）；默认不含已忽略的。"""
+        sql = "SELECT COUNT(*) AS n FROM jobs WHERE status = 'failed'"
+        if not include_ignored:
+            sql += " AND ignored = 0"
+        rows = self._store.query(sql)
+        return int(rows[0]["n"]) if rows else 0
+
     # ------------------------------------------------------------------
     # 消息级结果（已转发 / 部分成功 / 发送失败 按消息统计）
     # ------------------------------------------------------------------

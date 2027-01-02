@@ -118,6 +118,12 @@ const usage = computed(() => usageMap.value[draft.id] || { rules: [], targets: [
 const usageCount = computed(() => usage.value.rules.length + usage.value.targets.length)
 const officialLock = computed(() => platformMode.value === 'qq_official')
 const maxMediaNow = computed(() => (officialLock.value ? 1 : maxMediaGeneral.value))
+// 媒体上限的说明文字只有这一份来源：官方机器人固定锁 1（不跟随设置），其它平台才显示设置里的数字
+const OFFICIAL_MEDIA_TEXT = 'QQ 官方机器人每条消息最多带 1 个图片/视频（固定限制，不跟随「设置」里的媒体数）'
+const mediaLimitText = computed(() =>
+  officialLock.value ? OFFICIAL_MEDIA_TEXT : `每条消息最多带 ${maxMediaGeneral.value} 个图片/视频（在「设置」里可以改）`,
+)
+const saveBlockedTip = computed(() => (notLoggedIn.value ? '先扫码登录抖音后才能保存模板' : ''))
 
 const stateText = computed(() => {
   if (isBuiltin.value) return '内置默认模板（只读）'
@@ -480,6 +486,11 @@ function copyPreset(p) {
 
 async function doCopyPreset(p) {
   if (!p || busy.value) return
+  if (notLoggedIn.value) {
+    notify('先扫码登录抖音，才能把模板库复制成新模板', 'info')
+    openLogin()
+    return
+  }
   busy.value = `preset:${p.id}`
   const res = await saveTemplate({ preset: p.id, name: `${p.name} 副本` })
   busy.value = ''
@@ -518,6 +529,11 @@ function applyServerIssues(res) {
 
 async function doSave() {
   if (busy.value || isBuiltin.value) return false
+  if (notLoggedIn.value) {
+    notify('先扫码登录抖音，才能保存模板', 'info')
+    openLogin()
+    return false
+  }
   if (!String(draft.name || '').trim()) {
     notify('模板名称不能为空，请先给模板起个名字', 'bad')
     if (nameInput.value) nameInput.value.focus()
@@ -553,6 +569,11 @@ async function doSave() {
 
 async function saveAsNew() {
   if (busy.value) return
+  if (notLoggedIn.value) {
+    notify('先扫码登录抖音，才能另存为新模板', 'info')
+    openLogin()
+    return
+  }
   const name = String(draft.name || '').trim()
   const copyName = name ? `${name} 副本` : '未命名模板'
   busy.value = 'saveas'
@@ -646,9 +667,7 @@ function paletteTitle(type) {
   if (isBuiltin.value) return '内置默认模板不能修改，先点「复制一份再改」'
   if (type === 'video' && hasVideo.value) return '视频最多放 1 个'
   if ((type === 'image' || type === 'video') && mediaFull.value) {
-    return officialLock.value
-      ? 'QQ 官方机器人每条消息只能带 1 个图片或视频'
-      : `每条消息最多带 ${maxMediaNow.value} 个图片或视频（在「设置」里可以改）`
+    return officialLock.value ? OFFICIAL_MEDIA_TEXT : mediaLimitText.value
   }
   return `添加一个「${blockLabel(type)}」积木`
 }
@@ -723,8 +742,25 @@ function addButton() {
   blocks.push({ id: newBlockId(), type: 'row', children: [newButtonBlock()] })
 }
 
+// 按钮（单个按钮或整行按钮）必须排在最下面：不能上移到普通积木前面，普通积木也不能下移到按钮后面
+function moveBlocked(i, delta) {
+  const blocks = draft.blocks
+  const j = i + delta
+  if (j < 0 || j >= blocks.length) return ''
+  const a = blocks[i]
+  const b = blocks[j]
+  if (isButtonish(a) && !isButtonish(b)) return '按钮必须放在所有其他积木的最后面，不能移到普通积木前面'
+  if (!isButtonish(a) && isButtonish(b)) return '按钮必须放在所有其他积木的最后面，普通积木不能移到按钮后面'
+  return ''
+}
+
 function moveBlock(i, delta) {
   if (isBuiltin.value) return
+  const why = moveBlocked(i, delta)
+  if (why) {
+    notify(why, 'info')
+    return
+  }
   const blocks = draft.blocks
   const to = i + delta
   if (to < 0 || to >= blocks.length) return
@@ -777,7 +813,7 @@ onBeforeUnmount(() => {
     <!-- 未登录时优先提示「先扫码登录」 -->
     <div v-if="notLoggedIn" class="callout info callout-action">
       <Icon name="user" :size="16" />
-      <span>还没有登录抖音。登录后才能开始搬运消息；模板可以先看、先改、先保存。</span>
+      <span>还没有登录抖音。当前可先查看、试用和本地编辑模板；登录后才能保存并用于转发。</span>
       <button class="btn small primary" @click="openLogin">先扫码登录</button>
     </div>
 
@@ -835,7 +871,13 @@ onBeforeUnmount(() => {
               <strong>{{ p.name }}</strong>
               <p class="hint">{{ p.description }}</p>
             </div>
-            <button class="btn small" type="button" :disabled="!!busy" @click="copyPreset(p)">
+            <button
+              class="btn small"
+              type="button"
+              :disabled="!!busy || notLoggedIn"
+              :title="notLoggedIn ? saveBlockedTip : ''"
+              @click="copyPreset(p)"
+            >
               {{ busy === 'preset:' + p.id ? '正在复制…' : '复制到已有模板' }}
             </button>
           </div>
@@ -869,7 +911,13 @@ onBeforeUnmount(() => {
           <div class="tpl-save-actions">
             <span class="tpl-state" :class="stateTone"><span class="sdot"></span>{{ stateText }}</span>
             <template v-if="isBuiltin">
-              <button class="btn small primary" type="button" :disabled="!!busy" @click="saveAsNew">
+              <button
+                class="btn small primary"
+                type="button"
+                :disabled="!!busy || notLoggedIn"
+                :title="notLoggedIn ? saveBlockedTip : '复制成一个可编辑的新模板'"
+                @click="saveAsNew"
+              >
                 <Icon name="copy" :size="13" /><span>{{ busy === 'saveas' ? '正在复制…' : '复制一份再改' }}</span>
               </button>
             </template>
@@ -877,8 +925,8 @@ onBeforeUnmount(() => {
               <button
                 class="btn small primary"
                 type="button"
-                :disabled="!!busy || !dirty"
-                :title="dirty ? '校验通过后保存，立即生效' : '还没有改动'"
+                :disabled="!!busy || !dirty || notLoggedIn"
+                :title="notLoggedIn ? saveBlockedTip : dirty ? '校验通过后保存，立即生效' : '还没有改动，不用保存'"
                 @click="doSave"
               >
                 <Icon name="check" :size="13" /><span>{{ busy === 'save' ? '正在保存…' : '保存修改' }}</span>
@@ -886,8 +934,8 @@ onBeforeUnmount(() => {
               <button
                 class="btn small"
                 type="button"
-                :disabled="!!busy"
-                title="复制成一个新模板保存，当前模板不变"
+                :disabled="!!busy || notLoggedIn"
+                :title="notLoggedIn ? saveBlockedTip : '复制成一个新模板保存，当前模板不变'"
                 @click="saveAsNew"
               >{{ busy === 'saveas' ? '正在另存…' : '另存为新模板' }}</button>
               <button
@@ -935,7 +983,7 @@ onBeforeUnmount(() => {
         <div v-if="!isBuiltin" class="tpl-palette">
           <div class="tpl-palette-head">
             <strong>添加积木</strong>
-            <span class="hint">点一下就加到模板里；顺序用积木左边的箭头调整，按钮会自动排在最后。</span>
+            <span class="hint">点一下就加到模板里；文字默认纵向排列，一行多块请用「信息行」或「按钮行」。顺序用积木左边的箭头调整，按钮会自动排在最后。</span>
           </div>
           <div v-for="g in PALETTE" :key="g.title" class="tpl-pal-group">
             <span class="tpl-pal-title">{{ g.title }}</span>
@@ -971,9 +1019,13 @@ onBeforeUnmount(() => {
           </details>
           <p v-if="officialLock" class="tpl-lock-note">
             <Icon name="shield" :size="14" />
-            <span>QQ 官方机器人每条消息只能带 <strong>1</strong> 个图片或视频；放满 1 个后，「图片」「视频」会变灰。</span>
+            <span>QQ 官方机器人每条消息最多带 <strong>1</strong> 个图片/视频（固定限制，不跟随「设置」）；放满 1 个后，「图片」「视频」会变灰。</span>
           </p>
-          <p v-else-if="mediaFull" class="hint">
+          <p v-if="officialLock && mediaCount > 1" class="tpl-lock-note tpl-lock-bad">
+            <Icon name="alert" :size="14" />
+            <span>这个模板里有 <strong>{{ mediaCount }}</strong> 个图片/视频，超过官方机器人的 1 个上限：请删到只剩 1 个，否则不能保存，也不能用于官方机器人目标。</span>
+          </p>
+          <p v-else-if="!officialLock && mediaFull" class="hint">
             图片和视频已经有 {{ mediaCount }} 个，达到每条消息上限 {{ maxMediaNow }} 个（在「设置」里可以改）。
           </p>
         </div>
@@ -993,6 +1045,8 @@ onBeforeUnmount(() => {
               :issues-by="issuesBy"
               :max-buttons="maxButtons"
               :flash="flashId"
+              :up-blocked="moveBlocked(i, -1)"
+              :down-blocked="moveBlocked(i, 1)"
               @move="moveBlock(i, $event)"
               @remove="removeBlock(i)"
               @duplicate="duplicateBlock(i)"
@@ -1000,7 +1054,7 @@ onBeforeUnmount(() => {
           </li>
         </ol>
         <p v-if="draft.blocks.length" class="hint">
-          积木从上到下排版；按钮行会以「按钮文字：链接」的形式跟在最后面。最多 {{ maxLength }} 字一条，超出的按换行拆成多条，不会丢内容。
+          积木从上到下纵向排版，一行多块请用「信息行」或「按钮行」；按钮行会以「按钮文字：链接」的形式跟在最后面。最多 {{ maxLength }} 字一条，超出的按换行拆成多条，不会丢内容。
         </p>
 
         <details class="tpl-ph-ref">
@@ -1044,9 +1098,9 @@ onBeforeUnmount(() => {
             </div>
             <p v-if="officialLock" class="tpl-lock-note">
               <Icon name="shield" :size="14" />
-              <span>QQ 官方机器人每条消息只能带 <strong>1</strong> 个图片或视频（固定为 1，不能修改）。</span>
+              <span>QQ 官方机器人每条消息最多带 <strong>1</strong> 个图片/视频（固定限制，不跟随「设置」）。</span>
             </p>
-            <p v-else class="hint">每条消息最多带 {{ maxMediaGeneral }} 个图片或视频（在「设置」里可以改）。</p>
+            <p v-else class="hint">{{ mediaLimitText }}</p>
             <p v-if="officialUsed" class="hint">这个模板正被 QQ 官方机器人的目标使用，所以固定按官方机器人校验。</p>
           </div>
 
@@ -1153,7 +1207,7 @@ onBeforeUnmount(() => {
           <button class="btn" type="button" :disabled="!!busy" @click="cancelSwitch">留在当前</button>
           <button class="btn" type="button" :disabled="!!busy" @click="pendingDiscard">放弃修改并切换</button>
           <button
-            v-if="String(draft.name || '').trim() || (draft.blocks || []).length"
+            v-if="!notLoggedIn && (String(draft.name || '').trim() || (draft.blocks || []).length)"
             class="btn primary"
             type="button"
             :disabled="!!busy"

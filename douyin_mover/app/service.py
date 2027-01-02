@@ -26,6 +26,7 @@ from ..core import policy
 from ..core.defaults import normalize_settings
 from ..core.model import (
     ACCOUNT_STATE_TEXT,
+    ACTIVITY_KINDS,
     FAILURE_RETRYABLE,
     PENDING_TYPE_TEXT,
     RECEIVER_STATE_TEXT,
@@ -86,9 +87,10 @@ _METRIC_DEFINITIONS: dict[str, str] = {
     "matched": "命中规则并生成发送任务的消息（= 收到 − 已跳过）",
     "forwarded": "所有目标都发送成功的消息",
     "partial": "部分目标成功、部分失败的消息",
-    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只算消息本身没发出去，媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
+    "failed": "所有目标都发送失败的消息（已忽略的也算在内；只统计当天新失败的，之前还没处理的「已放弃」在首页待处理里单独列出，不计入今日失败；媒体下载失败、登录失效等问题不算在这里，见首页「待处理事项」）",
     "media_failed": "媒体下载失败、没能发送的消息（单列，不算在「发送失败」里；处理进度见首页「待处理事项」，记录里可按「媒体失败」筛选）",
     "ignored": "已忽略的发送失败（仍算失败，不再提醒）",
+    "abandoned": "此刻还没处理的「已放弃」发送失败（含今天以前失败的；在首页待处理里单独列出，不计入今日「发送失败」，这是此刻数量，不是今日累计）",
     "recovered": "断线补回的消息，只记录不转发（不计入收到）",
     "skipped": "未转发并跳过的消息（重复 + 没有规则命中 + 没有可发送内容）",
     "skipped_duplicate": "重复消息，已跳过",
@@ -1417,6 +1419,8 @@ class MoverService:
         today_raw = {name: self.activity.today(name, day=day) for name in _RAW_COUNTERS}
         total_raw = {name: self.activity.counter(name) for name in _RAW_COUNTERS}
         retrying = self.queue.retrying_count()
+        # 已放弃、还没处理（未忽略）的发送失败：此刻数量；它们可能不是今天失败的，所以不计入今日「发送失败」
+        abandoned = self.queue.failed_count(include_ignored=False)
 
         def build(src: dict[str, int], ignored: int) -> dict[str, int]:
             skipped = src["duplicates"] + src["skipped_no_rule"] + src["skipped_empty"]
@@ -1428,6 +1432,7 @@ class MoverService:
                 "failed": src["failed"],
                 "media_failed": src["media_failed"],
                 "ignored": ignored,
+                "abandoned": abandoned,
                 "recovered": src["recovered"],
                 "skipped": skipped,
                 "skipped_duplicate": src["duplicates"],
@@ -1499,12 +1504,14 @@ class MoverService:
             size = 100
         kind_text = str(kind or "").strip() or None
         events = self.activity.list(kind=kind_text, ok=_parse_bool(ok), q=str(q or ""), limit=size)
-        # 各类型条数（不受当前筛选影响），记录页筛选胶囊上的数字用
-        counts: dict[str, int] = {}
-        for e in self.activity.list(limit=500):
-            k = str(e.get("kind") or "")
-            counts[k] = counts.get(k, 0) + 1
-        return {"ok": True, "events": events, "counts": counts}
+        # 各类型条数（整张表、不受当前筛选影响），记录页筛选胶囊上的数字用；
+        # 每条记录只有一个类型，所以各类型之和 = total = 全部（胶囊数字一定加得平）。
+        raw_counts = self.activity.kind_counts()
+        counts: dict[str, int] = {k: int(raw_counts.get(k, 0)) for k in ACTIVITY_KINDS}
+        for k, n in raw_counts.items():
+            if k not in counts:
+                counts[k] = int(n)
+        return {"ok": True, "events": events, "counts": counts, "total": sum(counts.values())}
 
     def log_lines(self, *, level: Any = None, q: Any = None, limit: Any = 200) -> dict[str, Any]:
         return {

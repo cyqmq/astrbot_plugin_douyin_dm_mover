@@ -769,12 +769,14 @@ def test_metrics_today_total_and_day_rollover(make_service, clock):
     assert set(data["definitions"]) >= {"received", "forwarded", "partial", "failed", "ignored", "recovered", "skipped"}
     assert "只记录不转发" in data["definitions"]["recovered"]
 
-    # 跨天：今日清零，总计不变
+    # 跨天：今日累计清零，总计不变；「已放弃待处理」是此刻数量（还有 2 条没处理），不按天清零
     clock.advance(86400)
     after = svc.metrics()
     assert after["day"] != data["day"]
-    assert all(v == 0 for v in after["today"].values())
+    assert all(v == 0 for k, v in after["today"].items() if k != "abandoned")
+    assert after["today"]["abandoned"] == 2
     assert after["total"] == total
+    assert after["total"]["abandoned"] == 2
 
 
 def test_metrics_no_rule_and_empty_skips(make_service):

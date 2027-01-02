@@ -16,6 +16,9 @@ const props = defineProps({
   maxButtons: { type: Number, default: 5 },
   flash: { type: String, default: '' },
   depth: { type: Number, default: 0 },
+  // 不能上移 / 下移的原因（例如按钮必须排在最后）；空 = 可以移
+  upBlocked: { type: String, default: '' },
+  downBlocked: { type: String, default: '' },
 })
 
 defineEmits(['move', 'remove', 'duplicate'])
@@ -87,17 +90,17 @@ function addButton() {
         <button
           class="icon-btn"
           type="button"
-          :title="readonly ? '内置默认模板不能调整顺序' : index <= 0 ? '已经是第一个了' : '上移'"
+          :title="readonly ? '内置默认模板不能调整顺序' : index <= 0 ? '已经是第一个了' : upBlocked || '上移'"
           aria-label="上移这个积木"
-          :disabled="readonly || index <= 0"
+          :disabled="readonly || index <= 0 || !!upBlocked"
           @click="$emit('move', -1)"
         ><Icon name="arrow" :size="13" class="up" /></button>
         <button
           class="icon-btn"
           type="button"
-          :title="readonly ? '内置默认模板不能调整顺序' : index >= total - 1 ? '已经是最后一个了' : '下移'"
+          :title="readonly ? '内置默认模板不能调整顺序' : index >= total - 1 ? '已经是最后一个了' : downBlocked || '下移'"
           aria-label="下移这个积木"
-          :disabled="readonly || index >= total - 1"
+          :disabled="readonly || index >= total - 1 || !!downBlocked"
           @click="$emit('move', 1)"
         ><Icon name="arrow" :size="13" class="down" /></button>
       </div>

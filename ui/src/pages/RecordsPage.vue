@@ -27,9 +27,11 @@ import {
 import Icon from '../components/Icon.vue'
 import EventRow from '../components/EventRow.vue'
 
+// 每条记录只有一个类型，所以各类型的条数加起来 = 全部（后端返回的 total 与 counts 同源，一定加得平）。
+// 「收到并排队」只算「收到消息、已加入发送队列」这类记录；之后的「已送达 / 发送失败」是另一条记录，分开统计。
 const FILTERS = [
   { kind: '', label: '全部' },
-  { kind: 'received', label: '收到' },
+  { kind: 'received', label: '收到并排队' },
   { kind: 'forwarded', label: '已送达' },
   { kind: 'failed', label: '发送失败' },
   { kind: 'media_failed', label: '媒体失败' },
@@ -47,6 +49,7 @@ const query = ref('')
 const appliedQuery = ref('')
 const events = ref([])
 const counts = ref({})
+const totalAll = ref(0)
 const loading = ref(false)
 const busyId = ref('')
 const now = ref(Date.now() / 1000)
@@ -65,7 +68,9 @@ const emptyText = computed(() => {
   return '暂时没有记录。收到消息、已送达、发送失败、媒体下载失败、跳过都会显示在这里；如果刚装好，先登录抖音并添加一条转发规则。'
 })
 
-const totalCount = computed(() => Object.values(counts.value).reduce((sum, n) => sum + Number(n || 0), 0))
+const sumCounts = computed(() => Object.values(counts.value).reduce((sum, n) => sum + Number(n || 0), 0))
+// 「全部」优先用后端给的 total（和 counts 同源）；老数据没给 total 时退回各类型之和，保证一定加得平
+const totalCount = computed(() => (Number(totalAll.value || 0) > 0 ? Number(totalAll.value) : sumCounts.value))
 
 function countOf(f) {
   if (!f.kind) return totalCount.value
@@ -94,6 +99,7 @@ async function loadEvents() {
   if (res.ok) {
     events.value = res.events || []
     if (res.counts && typeof res.counts === 'object') counts.value = res.counts
+    totalAll.value = Number(res.total || 0)
   } else {
     notify(res.detail || '读取活动记录失败', 'bad')
   }
@@ -326,6 +332,7 @@ watch(
             :key="f.kind"
             class="chip"
             :class="{ on: kind === f.kind }"
+            :title="f.kind ? `只显示「${f.label}」这类记录` : '全部记录 = 各类型之和（每条记录只算一个类型）'"
             @click="kind = f.kind"
           >{{ f.label }} <span class="chip-n">{{ countOf(f) }}</span></button>
         </div>
@@ -365,6 +372,9 @@ watch(
         共 <strong>{{ events.length }}</strong> 条
         <template v-if="kind">（筛选：{{ filterLabel }}）</template>
         <template v-if="appliedQuery">（关键词：{{ appliedQuery }}）</template>
+        <template v-if="!kind && !appliedQuery && totalCount > events.length">
+          （最多显示最近 {{ events.length }} 条，共保留 {{ totalCount }} 条）
+        </template>
       </p>
       <p v-if="!events.length && !loading" class="empty">{{ emptyText }}</p>
       <div v-else class="ev-list">

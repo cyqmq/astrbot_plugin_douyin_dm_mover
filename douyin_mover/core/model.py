@@ -313,7 +313,7 @@ class Template:
     name: str = ""
     blocks: list[dict[str, Any]] = field(default_factory=list)
     builtin: bool = False  # 内置默认模板：不能删、不能改（可以复制后改）
-    preset: str = ""  # 从哪个预设创建（群消息卡 / 视频分享卡 / 纯文本提醒）
+    preset: str = ""  # 从哪个预设创建（群消息卡 / 视频卡片（封面+链接） / 纯文本提醒）
     created_at: float = 0.0
     updated_at: float = 0.0
 
