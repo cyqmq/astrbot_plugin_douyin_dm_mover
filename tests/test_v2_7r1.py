@@ -26,6 +26,15 @@ PLATFORMS = [
 ]
 
 
+def _hm(ts: float) -> str:
+    """时间戳按本机时区格式化成 HH:MM（CI 机器时区不一定是东八区，不能写死钟点）。"""
+    return datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+MSG_HM = _hm(1767250000.0)  # make_msg 的发送时间
+SAMPLE_HM = _hm(1767250320.0)  # 模板预览示例消息的时间
+
+
 class Clock:
     def __init__(self, start: float = 1767250000.0):
         self.now = float(start)
@@ -136,7 +145,7 @@ def test_default_template_matches_builtin_format():
     msg.media = [Media(type="image", url="https://i/1.jpg"), Media(type="video", url="https://v/1.mp4")]
     out = tpl.render_template(default, msg, max_length=1000)
     assert out == fmt.format_message(msg)
-    assert out.text == "[抖音] 阿明 · 14:46\n标题\n简介\nhttps://www.douyin.com/video/1"
+    assert out.text == f"[抖音] 阿明 · {MSG_HM}\n标题\n简介\nhttps://www.douyin.com/video/1"
     assert [m.url for m in out.media] == ["https://i/1.jpg", "https://v/1.mp4"]
 
 
@@ -298,7 +307,7 @@ def test_service_preview_template(make_service):
     group = svc.preview_template(
         {"blocks": [_block("b1", "info")]}, sample={"source_kind": "group", "group": "福利群", "nickname": "小红"}
     )
-    assert group["rendered"]["text"] == "[抖音群] 福利群 · 小红 · 14:52"
+    assert group["rendered"]["text"] == f"[抖音群] 福利群 · 小红 · {SAMPLE_HM}"
 
     # 硬错误：标红并回退默认模板渲染
     bad = svc.preview_template({"blocks": [_block("b1", "text", text="${bad}")]})
@@ -315,7 +324,7 @@ def test_service_preview_template(make_service):
     tpl_id = svc.save_template({"name": "已保存", "blocks": [_block("b1", "text", text="固定文字")]})["template"]["id"]
     saved = svc.preview_template({"template_id": tpl_id})
     assert saved["rendered"]["text"] == "固定文字"
-    assert svc.preview_template({"preset": "text_alert"})["rendered"]["text"].startswith("抖音 · 阿明 · 14:52")
+    assert svc.preview_template({"preset": "text_alert"})["rendered"]["text"].startswith(f"抖音 · 阿明 · {SAMPLE_HM}")
 
 
 def test_save_template_official_platform_locks_media_to_one(make_service):
@@ -388,7 +397,7 @@ def test_service_rule_target_template_and_official_fallback(make_service, clock)
     svc.worker.run_once()
     target, rendered = sink.sent[-1]
     assert target.adapter_id == "qq_official" and target.target_id == "789"
-    assert rendered.text.startswith("[抖音] 阿明 · 14:46\n官方图")
+    assert rendered.text.startswith(f"[抖音] 阿明 · {MSG_HM}\n官方图")
 
 
 # ============================================================
@@ -543,7 +552,7 @@ def test_pending_retry_reuses_same_job_and_fixes_counts(make_service, clock):
     _add_rule(svc, [{"target_id": t1, "template_id": ""}])
 
     job = _fail_one(svc, sink)
-    assert job.failure_kind == "retryable" and job.payload[0].text == "[抖音] 阿明 · 14:46\n你好"
+    assert job.failure_kind == "retryable" and job.payload[0].text == f"[抖音] 阿明 · {MSG_HM}\n你好"
     data = svc.pending()
     assert data["ok"] is True and data["count"] == 1
     item = data["items"][0]
@@ -573,7 +582,7 @@ def test_pending_retry_reuses_same_job_and_fixes_counts(make_service, clock):
 
     # 重试成功 → 待处理清空，消息级结果从「发送失败」修正为「已转发」
     assert svc.worker.run_once() is True
-    assert sink.sent[-1][1].text == "[抖音] 阿明 · 14:46\n你好"
+    assert sink.sent[-1][1].text == f"[抖音] 阿明 · {MSG_HM}\n你好"
     assert svc.pending()["items"] == []
     m = svc.metrics()["total"]
     assert (m["failed"], m["forwarded"], m["partial"], m["retrying"]) == (0, 1, 0, 0)
