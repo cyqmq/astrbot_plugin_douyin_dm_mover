@@ -75,6 +75,23 @@ def test_new_schema_does_not_trigger_migration_but_old_config_does():
     assert _legacy_changed({"routes": [], "default_target_group": ""}, defaults) is True
 
 
+def test_ui_never_uses_native_dialogs():
+    """插件页面可能嵌在 AstrBot 控制台里，浏览器原生 confirm/alert/prompt 可能被拦掉，界面必须用页面内弹窗。"""
+    ui_src = os.path.join(ROOT, "ui", "src")
+    pat = re.compile(r"(?<![\w.$])(?:window\.)?(?:confirm|alert|prompt)\s*\(")
+    hits = []
+    for base, _dirs, files in os.walk(ui_src):
+        for name in files:
+            if not name.endswith((".vue", ".js")):
+                continue
+            path = os.path.join(base, name)
+            with open(path, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    if pat.search(line):
+                        hits.append(f"{os.path.relpath(path, ROOT)}:{lineno}: {line.strip()[:80]}")
+    assert not hits, hits
+
+
 def test_docs_mention_2_0_0():
     assert "## [2.0.0]" in _read("CHANGELOG.md")
     assert "2.0" in _read("README.md")

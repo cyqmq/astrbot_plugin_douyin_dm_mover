@@ -9,6 +9,7 @@ import Icon from './Icon.vue'
 const busy = ref('')
 const recoverText = ref('')
 const recoverOk = ref(true)
+const confirmLogout = ref(false)
 
 const status = computed(() => store.status || {})
 const acct = computed(() => status.value.account || {})
@@ -34,6 +35,7 @@ const now = computed(() => Date.now() / 1000)
 
 function close() {
   ui.drawer = false
+  confirmLogout.value = false
 }
 
 async function reconnect() {
@@ -45,12 +47,17 @@ async function reconnect() {
   refreshLive()
 }
 
+function askLogout() {
+  if (busy.value) return
+  confirmLogout.value = true
+}
+
 async function logout() {
   if (busy.value) return
-  if (!window.confirm('确定退出抖音登录吗？退出后需要重新扫码才能继续搬运。')) return
   busy.value = 'logout'
   const res = await apiPost('account/logout', {})
   busy.value = ''
+  confirmLogout.value = false
   notify(res.detail || (res.ok ? '已退出登录' : '退出登录没有成功'), res.ok ? 'ok' : 'bad')
   refreshLive()
 }
@@ -100,8 +107,8 @@ async function runRecover() {
               {{ state === 'needs_login' ? '重新扫码登录' : '扫码登录' }}
             </button>
             <button v-if="state === 'logging_in'" class="btn" @click="openLogin">查看登录二维码</button>
-            <button v-if="canLogout" class="btn danger" :disabled="!!busy" @click="logout">
-              {{ busy === 'logout' ? '正在退出…' : '退出登录' }}
+            <button v-if="canLogout" class="btn danger" :disabled="!!busy" @click="askLogout">
+              退出登录
             </button>
           </div>
         </section>
@@ -163,5 +170,19 @@ async function runRecover() {
         </section>
       </div>
     </aside>
+  </div>
+
+  <div v-if="confirmLogout" class="mask" @click.self="confirmLogout = false">
+    <div class="modal modal-small" role="dialog" aria-modal="true" aria-label="退出抖音登录">
+      <div class="modal-head">
+        <h2>退出抖音登录？</h2>
+        <button class="icon-btn" title="关闭" @click="confirmLogout = false"><Icon name="close" :size="18" /></button>
+      </div>
+      <p class="hint">退出后需要重新扫码才能继续搬运；已经设好的转发规则、消息模板和记录都不会丢。</p>
+      <div class="modal-actions">
+        <button class="btn" :disabled="!!busy" @click="confirmLogout = false">取消</button>
+        <button class="btn danger" :disabled="!!busy" @click="logout">{{ busy === 'logout' ? '正在退出…' : '退出登录' }}</button>
+      </div>
+    </div>
   </div>
 </template>
