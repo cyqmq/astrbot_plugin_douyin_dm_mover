@@ -23,21 +23,28 @@ SOFTWARE.
 ---
 例外声明（Non-Covered / Third-Party Code）：
 
-1. `dyf_gateway/douyin/vendored/`：来自
-   [cv-cat/DouYin_Spider](https://github.com/cv-cat/DouYin_Spider) 私信 WebSocket/Protobuf
-   协议的最小子集，**不在上述 MIT 许可范围内**。该上游仓库**未提供开源许可文件**（默认保留
+1. `douyin_mover/douyin/alemonjs/bd_ticket.py`：BDTicket 安全票据部分移植自
+   [cv-cat/DouYin_Spider](https://github.com/cv-cat/DouYin_Spider) 的 `utils/bd_ticket.py` 与
+   `builder/header.py`，**不在上述 MIT 许可范围内**。该上游仓库**未提供开源许可文件**（默认保留
    所有权利），其 README 声明仅供学习与技术研究使用、严禁发布不良或违法内容。引用该子集
    仅限学习与技术研究用途；如需商业分发或超出学习研究场景，请先取得上游作者授权。
+   （`douyin_mover/douyin/proto.py` 的 Protobuf 解码器为独立编写的纯 Python 实现，仅参考了
+   DouYin_Spider 使用到的消息字段定义。）
 
-2. `dyf_gateway/douyin/video.py` 的 `parse_video_info`/`remove_video_watermark`/
-   `_p_play_addr`/`_p_bit_rates`：摘取自
+2. `douyin_mover/douyin/media.py` 中摘取自 ParseHub 的 `parse_video_info` /
+   `remove_video_watermark` 等函数：来自
    [z-mio/ParseHub](https://github.com/z-mio/ParseHub)（MIT License，
-   Copyright (c) 2024 梓澪），保留上游版权与许可声明（详见 `video.py` 模块注释），
+   Copyright (c) 2024 梓澪），保留上游版权与许可声明（详见模块注释），
    MIT 许可文本见 https://github.com/z-mio/ParseHub/blob/master/LICENSE。
 
-3. `dyf_gateway/douyin/frontier.py`、`dyf_gateway/douyin/frontier_sync.py`、
-   `dyf_gateway/douyin/im_http.py` 以及 `dyf_gateway/douyin/vendored/proto.py` 中的
+3. `douyin_mover/douyin/frontier.py`、`douyin_mover/douyin/sync.py`、
+   `douyin_mover/douyin/api.py` 以及 `douyin_mover/douyin/proto.py` 中的
    Frame/LZ4/ACK/Request/Response 编解码：移植自
    [zhinjs/douyin-im](https://github.com/zhinjs/douyin-im)（MIT License，
    Copyright (c) 2025-2026 Zhin.js contributors），保留上游版权与许可声明（详见各模块头部注释），
    MIT 许可文本见 https://github.com/zhinjs/douyin-im/blob/main/LICENSE。
+
+4. `douyin_mover/douyin/alemonjs/`（`abogus.py`、`qr.py`、`sign.py`、`http.py`、`sm3.py`、
+   `mixmode.py`、`device.py`、`contact.py`、`profile.py`、`source_info.py` 等）：移植自
+   `@alemonjs/douyin`（desktop 扫码登录与二次验证的纯 Python 移植），保留各模块头部对上游
+   实现的说明。

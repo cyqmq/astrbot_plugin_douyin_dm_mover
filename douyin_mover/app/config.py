@@ -1,7 +1,7 @@
 """2.0 数据目录配置：rules.json / settings.json / targets.json / templates.json 的读写。
 
 - 2.0 的设置以数据目录的 settings.json 为唯一来源（默认值来自 core.defaults，文件里只保存改过的项）；
-  AstrBot 插件配置（旧版 _conf_schema.json 那套）只作为旧数据转换的输入，不参与 2.0 运行；
+  AstrBot 插件配置（插件配置页 / 旧版 _conf_schema.json 那套）只作为旧数据转换的输入，不参与 2.0 运行；
 - 规则存 rules.json（结构：{"version": 1, "routes": [...]}），规则的目标项引用目标资源
   （{"target_id": "tgt_…", "template_id": "tpl_…"}），运行时由 targets.json 解析成实际发送目标；
 - 目标资源存 targets.json（{"version": 1, "targets": [...]}），模板存 templates.json

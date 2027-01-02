@@ -1,47 +1,19 @@
 # 开发期静态检查配置（AstrBot 插件不会在运行时执行 ruff）
 [lint]
-# 有意保留宽异常捕获：网关网络循环必须吞掉一切异常以维持连接，
-# 生命周期钩子不得因关闭异常而中断。
+# 有意保留宽异常捕获：网络循环必须吞掉一切异常以维持连接；生命周期钩子不得因关闭异常而中断。
 extend-ignore = []
 
 [lint.per-file-ignores]
-"dyf_gateway/douyin/login/*.py" = ["BLE001", "S110"]
-"dyf_gateway/douyin/vendored/login/**" = ["ALL"]
-"dyf_gateway/douyin/vendored/*.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/gateway.py" = ["BLE001", "S110"]
-"dyf_gateway/douyin/self_uid.py" = ["BLE001", "S110"]
-"dyf_gateway/douyin/converter.py" = ["BLE001"]
-"dyf_core/card.py" = ["BLE001"]
-"dyf_core/message_builder.py" = ["S110", "BLE001"]
-"dyf_core/alert.py" = ["BLE001"]
-"dyf_core/cache_manager.py" = ["BLE001", "S110"]
-"dyf_core/dashboard.py" = ["BLE001", "S110"]
-"dyf_core/dashboard_parts/*.py" = ["BLE001", "S110", "S112"]
-"dyf_core/listener.py" = ["BLE001"]
-"dyf_core/logs.py" = ["BLE001", "S110", "S112"]
-"dyf_core/message_sender.py" = ["BLE001", "S110"]
-"dyf_core/retry_manager.py" = ["BLE001"]
-"dyf_gateway/douyin/device.py" = ["BLE001", "S110"]
-"dyf_gateway/douyin/group.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/user.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/worker.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/frontier.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/frontier_sync.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/im_http.py" = ["BLE001", "S110", "S112"]
-"dyf_gateway/douyin/video.py" = ["BLE001", "S110"]
-"dyf_gateway/subprocess_gateway.py" = ["BLE001", "S110"]
-"dyf_gateway/__init__.py" = ["BLE001"]
 "main.py" = ["BLE001"]
-# 2.0 抖音适配器：网络/后台线程循环必须吞掉异常以维持连接；协议与登录模块为移植代码
+# 抖音适配器：网络/后台线程循环必须吞掉异常以维持连接；协议与登录模块为移植代码
 "douyin_mover/douyin/*.py" = ["BLE001", "S110", "S112"]
 "douyin_mover/douyin/alemonjs/*.py" = ["BLE001", "S110", "S112"]
-# 2.0 投递层：发送端抛任何异常都只能算这次失败，不能把投递线程带崩；读平台列表失败返回空
+# 投递层：发送端抛任何异常都只能算这次失败，不能把投递线程带崩；读平台列表失败返回空
 "douyin_mover/delivery/*.py" = ["BLE001", "S110"]
-# 2.0 应用层胶水：活动记录 / 告警失败只记日志，不能影响搬运主流程
+# 应用层胶水：活动记录 / 告警失败只记日志，不能影响搬运主流程
 "douyin_mover/app/notify.py" = ["BLE001", "S110"]
 "douyin_mover/app/pipeline.py" = ["BLE001", "S110"]
 # 测试代码：允许 assert / 宽异常捕获等测试惯用写法
 "tests/**/*.py" = ["ALL"]
 # 本地预览服务器（假数据）：处理请求出错时也返回 JSON，方便界面提示
 "ui/mock/*.py" = ["BLE001"]
-

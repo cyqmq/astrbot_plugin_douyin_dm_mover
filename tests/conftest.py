@@ -1,26 +1,4 @@
-"""pytest 全局夹具：导入 tests.helpers 即完成 astrbot 桩安装。"""
+"""pytest 全局夹具：导入 tests.helpers 即装好 astrbot 桩（脱机环境可跑测试）。"""
 from __future__ import annotations
 
-import pytest
-
-from tests.helpers import FakeContext, FakeGateway, make_config, make_msg
-
-
-@pytest.fixture
-def fake_context() -> FakeContext:
-    return FakeContext()
-
-
-@pytest.fixture
-def fake_gateway() -> FakeGateway:
-    return FakeGateway()
-
-
-@pytest.fixture
-def msg_factory():
-    return make_msg
-
-
-@pytest.fixture
-def config_factory():
-    return make_config
+import tests.helpers  # noqa: F401  - 导入即安装 astrbot 桩

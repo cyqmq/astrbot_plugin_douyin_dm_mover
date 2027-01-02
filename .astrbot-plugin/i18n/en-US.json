@@ -1,12 +1,12 @@
 {
   "metadata": {
     "display_name": "Douyin DM Mover",
-    "desc": "Forward private messages (videos / share cards) received by a Douyin bot account into a QQ group."
+    "desc": "Forward private messages and group messages received by a Douyin account to QQ groups or chats by rules."
   },
   "pages": {
     "status": {
       "title": "Mover Console",
-      "description": "Sign in to Douyin, edit forwarding rules, view recent activity and logs"
+      "description": "Sign in to Douyin, edit forwarding rules and message templates, view recent activity and logs"
     }
   }
 }

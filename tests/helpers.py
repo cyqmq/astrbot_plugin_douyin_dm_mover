@@ -1,7 +1,7 @@
-"""测试公共工具：astrbot 桩模块、FakeContext/FakeGateway、消息与配置工厂。
+"""测试公共工具：astrbot 桩模块与 FakeContext。
 
 本模块不依赖真实 AstrBot：导入时即把最小 astrbot.* 桩写入 sys.modules，
-供 dyf_core / dyf_gateway 在脱机环境（CI 无 AstrBot）下导入与测试。
+供 douyin_mover 在脱机环境（CI 无 AstrBot）下导入与测试。
 """
 from __future__ import annotations
 
@@ -215,20 +215,15 @@ def _install_astrbot_stubs() -> None:
 
 _install_astrbot_stubs()
 
-from astrbot.api.event import MessageChain
-from astrbot.api.message_components import ActionRow, Button, Image, Plain, Video
-
-from dyf_core.model import AuthState, InboundMessage, MessageType
-
 
 # ---------------------------------------------------------------------------
 # 假对象
 # ---------------------------------------------------------------------------
 class FakeContext:
-    """模拟 AstrBot Context：记录 send_message 调用，可注入发送失败。"""
+    """模拟 AstrBot Context：记录 send_message 调用，可注入发送失败，记录注册的页面接口。"""
 
     def __init__(self):
-        self.sent: list[tuple[str, MessageChain]] = []
+        self.sent: list[tuple[str, object]] = []
         self.api_routes: dict[tuple[str, str], object] = {}
         self.fail_targets: set[str] = set()
         self.failures_left: dict[str, int] = {}
@@ -245,141 +240,3 @@ class FakeContext:
     def register_web_api(self, route, handler, methods, desc=""):
         for m in methods:
             self.api_routes[(route, m)] = handler
-
-
-class FakeGateway:
-    """最小 MessageGateway 实现，供 Dashboard/Listener 测试使用。"""
-
-    def __init__(self):
-        self.auth_state = AuthState.OK
-        self.self_uid = 10001
-        self.login_in_progress = False
-        self.last_qr_content = None
-        self._login_backend = "alemonjs"
-        self.started = False
-        self.stopped = False
-        self.login_calls: list[int] = []
-        self.mfa_codes: list[str] = []
-        self.mfa_triggered = 0
-        self.groups: list[dict] = []
-        self.receiver_status: dict = {
-            "protocol": "desktop_frontier",
-            "state": "connected",
-            "connected": True,
-            "sync": {},
-        }
-        self.recovery_calls = 0
-
-    async def start(self):
-        self.started = True
-
-    async def stop(self):
-        self.stopped = True
-
-    async def login(self, timeout: int = 300):
-        self.login_calls.append(timeout)
-
-    async def logout(self):
-        return True
-
-    async def import_login(self, cookie_str: str, ticket: dict | None = None):
-        return True
-
-    async def set_self_uid(self, uid):
-        self.self_uid = uid
-
-    async def fetch_groups(self):
-        return list(self.groups)
-
-    async def trigger_recovery(self):
-        self.recovery_calls += 1
-        return {"ok": True, "detail": "补拉完成"}
-
-    def trigger_mfa_send(self):
-        self.mfa_triggered += 1
-
-    def submit_mfa_code(self, code: str):
-        self.mfa_codes.append(code)
-
-    async def stream(self):
-        if False:  # pragma: no cover - 空异步生成器
-            yield None
-
-    async def events(self):
-        if False:  # pragma: no cover
-            yield None
-
-
-# ---------------------------------------------------------------------------
-# 工厂
-# ---------------------------------------------------------------------------
-def make_msg(**overrides) -> InboundMessage:
-    """构造一条默认文本私信，可按字段覆盖。"""
-    data = {
-        "source_platform": "douyin",
-        "message_id": "1001",
-        "conversation_id": "0:1:2001:3001",
-        "peer_id": "2001",
-        "peer_name": "测试用户",
-        "type": MessageType.TEXT,
-        "text": "hello world",
-        "media_urls": [],
-        "video_url": "",
-        "card": None,
-        "timestamp": 1700000000,
-        "is_outgoing": False,
-        "raw": {},
-        "conversation_type": 1,
-        "group_id": None,
-        "sender_id": "2001",
-        "sender_sec_uid": None,
-    }
-    data.update(overrides)
-    return InboundMessage(**data)
-
-
-def make_config(**overrides) -> dict:
-    """构造最小插件配置；每次分配独立临时 data 目录。"""
-    data_dir = tempfile.mkdtemp(prefix="dyf-test-")
-    cfg = {
-        "_data_dir": data_dir,
-        "qq_adapter_id": "aiocqhttp",
-        "routes": [],
-        "default_target_group": "",
-        "templates": [],
-        "template_cards": [],
-        "header_template": "[转发] {source} {peer_name} · {time}",
-        "include_link": True,
-        "max_message_length": 1000,
-        "markdown_enabled": False,
-        "sanitize_body": True,
-        "card_enabled": False,
-        "max_media_per_batch": 9,
-        "dedup_enabled": True,
-        "dedup_window_seconds": 300,
-        "rate_limit_global_enabled": False,
-        "rate_limit_sender_enabled": False,
-        "retry_enabled": False,
-        "retry_interval_seconds": 60,
-        "retry_max_attempts": 3,
-        "alert_target": "",
-    }
-    cfg.update(overrides)
-    return cfg
-
-
-__all__ = [
-    "ActionRow",
-    "AuthState",
-    "Button",
-    "FakeContext",
-    "FakeGateway",
-    "Image",
-    "InboundMessage",
-    "MessageChain",
-    "MessageType",
-    "Plain",
-    "Video",
-    "make_config",
-    "make_msg",
-]

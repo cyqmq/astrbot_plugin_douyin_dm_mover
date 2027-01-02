@@ -20,7 +20,7 @@ jobs:
       - name: Ruff check
         run: ruff check .
       - name: Compile check
-        run: python -m compileall -q dyf_core dyf_gateway main.py dyf_config.py
+        run: python -m compileall -q douyin_mover main.py
       - name: Run pytest
         run: python -m pytest -q
 
