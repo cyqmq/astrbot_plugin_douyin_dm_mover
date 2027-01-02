@@ -924,7 +924,10 @@ class MoverService:
             tpl.updated_at = now
         if existing is not None:
             tpl.created_at = existing.created_at
-        issues = validate_template(tpl, max_media=self._max_media(), max_length=self._max_length())
+        # platform_type 可选：按「QQ 官方机器人」保存时媒体数锁 1（和实际发送时的上限一致），不写进模板本身
+        ptype = str(raw.get("platform_type") or "").strip()
+        max_media = 1 if ptype.lower().startswith("qq_official") else self._max_media()
+        issues = validate_template(tpl, platform_type=ptype, max_media=max_media, max_length=self._max_length())
         errors, warnings = split_issues(issues)
         if errors:
             return {"ok": False, "detail": "模板没有保存，请先修正标红的问题", "issues": issues, "warnings": warnings}

@@ -261,6 +261,37 @@ def _template_from_preset(preset_id: str, name: str, tid: str, now: float) -> di
     }
 
 
+def _preview_sample(data) -> object:
+    """预览用示例消息（和真实后端 service._sample_from 的覆盖项一致）；拿不到模板核心时返回 None。"""
+    if tpl_core is None:
+        return None
+    base = tpl_core.sample_message()
+    if not isinstance(data, dict) or not data:
+        return base
+    try:
+        from douyin_mover.core.model import IncomingMessage, Source
+    except Exception:
+        return base
+    kind = str(data.get("source_kind") or data.get("kind") or "private")
+    if kind == "group":
+        group = str(data.get("group") or "示例群聊")
+        nickname = str(data.get("nickname") or "小红")
+        source = Source(kind="group", chat_id="sample_g", chat_name=group, sender_id="sample_u2", sender_name=nickname)
+    else:
+        nickname = str(data.get("nickname") or "阿明")
+        source = Source(kind="private", chat_id="sample_u", chat_name=nickname)
+    return IncomingMessage(
+        id=base.id,
+        source=source,
+        kind=str(data.get("message_kind") or base.kind),
+        text=str(data.get("desc") if data.get("desc") is not None else data.get("text", base.text)),
+        title=str(data.get("title") if data.get("title") is not None else base.title),
+        link=str(data.get("link") if data.get("link") is not None else base.link),
+        media=list(base.media),
+        ts=base.ts,
+    )
+
+
 def _channels(now: float, sent: int, failed: int, last_success: float, last_error: str = "") -> list:
     return [
         {
@@ -1245,7 +1276,11 @@ class MockState:
             if existing is not None:
                 tpl.created_at = existing["created_at"]
             limits = self._template_limits()
-            issues = tpl_core.validate_template(tpl, max_media=limits["max_media"], max_length=limits["max_length"])
+            ptype = str(raw.get("platform_type") or "").strip()
+            max_media = 1 if ptype.lower().startswith("qq_official") else limits["max_media"]
+            issues = tpl_core.validate_template(
+                tpl, platform_type=ptype, max_media=max_media, max_length=limits["max_length"]
+            )
             errors, warnings = tpl_core.split_issues(issues)
             if errors:
                 return {
@@ -1310,7 +1345,7 @@ class MockState:
             max_length = int(self.state["settings"].get("max_message_length", 1000) or 1000)
             issues = tpl_core.validate_template(data, platform_type=ptype, max_media=max_media, max_length=max_length, require_name=False)
             errors, warnings = tpl_core.split_issues(issues)
-            msg = tpl_core.sample_message()
+            msg = _preview_sample(body.get("sample"))
             if errors:
                 used = next((t for t in self.state["templates"] if t["id"] == "tpl_default"), None) or data
             else:

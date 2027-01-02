@@ -31,6 +31,7 @@ export const ui = reactive({
   recordsTab: 'activity',
   recordsKind: '', // 从首页等地方跳过来时预先选中的记录筛选
   settingsAdvanced: false,
+  templateId: '', // 消息模板页上次选中的模板（离开页面再回来时恢复）
 })
 
 // 轻提示
@@ -173,6 +174,9 @@ export function saveRules(rules, mode = 'enable') {
 }
 export function saveTemplate(template) {
   return apiPost('templates', { template })
+}
+export function deleteTemplate(id) {
+  return apiPost('templates/delete', { id })
 }
 export function previewTemplate(payload) {
   return apiPost('templates/preview', payload || {})

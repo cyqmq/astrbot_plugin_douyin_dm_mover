@@ -260,3 +260,74 @@ export function stampName(date) {
   const d = date || new Date()
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
 }
+
+// ---------------------------------------------------------------------------
+// 模板积木（与后端 core/templates.py 的 BLOCK_TYPES 一致）
+// ---------------------------------------------------------------------------
+export const BLOCK_LABEL = {
+  text: '文本',
+  title: '标题',
+  desc: '描述',
+  link: '链接',
+  info: '信息行',
+  source: '来源平台',
+  time: '时间',
+  nickname: '发送者昵称',
+  group: '群名',
+  image: '图片',
+  video: '视频',
+  voice: '语音',
+  button: '按钮',
+  divider: '分割线',
+  gap: '间距',
+  row: '按钮行',
+  column: '纵向容器',
+}
+
+export function blockLabel(type) {
+  return BLOCK_LABEL[type] || type || '积木'
+}
+
+// 积木在列表里的一句话说明（不显示在输入框里，只看一眼知道是哪一块）
+export function blockSummary(b) {
+  if (!b) return ''
+  const s = (v) => String(v ?? '')
+  if (b.type === 'button') return `“${s(b.label) || '按钮'}” → ${s(b.url) || '（没填链接）'}`
+  if (b.type === 'text') return `“${s(b.text) || '（空）'}”`
+  if (b.type === 'title') return `“${s(b.text ?? '${title}') || '（空）'}”`
+  if (b.type === 'desc') return `“${s(b.text ?? '${desc}') || '（空）'}”`
+  if (b.type === 'link') return `“${s(b.text ?? '${link}') || '（空）'}”`
+  if (b.type === 'image' || b.type === 'video') {
+    const kind = b.type === 'image' ? '图片' : '视频'
+    return b.source === 'url' ? `固定${kind}：${s(b.url) || '（没填地址）'}` : `用消息里的${kind}`
+  }
+  if (b.type === 'voice') return b.source === 'url' ? `固定语音：${s(b.url) || '（没填地址）'}` : '用消息里的语音'
+  if (b.type === 'gap') return `高度 ${Number(b.size ?? 12)}`
+  if (b.type === 'divider') return '一条分割线'
+  if (b.type === 'info') return '[抖音] 昵称 · 时:分'
+  if (b.type === 'row' || b.type === 'column') {
+    const n = Array.isArray(b.children) ? b.children.length : 0
+    return n ? `${n} 个子积木` : '（空）'
+  }
+  return ''
+}
+
+export function newBlockId() {
+  return 'b_' + Math.random().toString(36).slice(2, 10)
+}
+
+export function cloneBlocks(blocks) {
+  return JSON.parse(JSON.stringify(blocks || []))
+}
+
+// 复制一个积木（连同里面的子积木）并换上新 id，避免 id 重复
+export function cloneBlockWithNewIds(block) {
+  const copy = JSON.parse(JSON.stringify(block || {}))
+  const reid = (x) => {
+    if (!x || typeof x !== 'object') return
+    x.id = newBlockId()
+    if (Array.isArray(x.children)) x.children.forEach(reid)
+  }
+  reid(copy)
+  return copy
+}

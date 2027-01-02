@@ -318,6 +318,24 @@ def test_service_preview_template(make_service):
     assert svc.preview_template({"preset": "text_alert"})["rendered"]["text"].startswith("抖音 · 阿明 · 14:52")
 
 
+def test_save_template_official_platform_locks_media_to_one(make_service):
+    """按 QQ 官方机器人保存时，图片 + 视频超过 1 个直接标红不保存；普通 QQ 仍按设置里的上限。"""
+    svc = make_service()
+    two = [_block("i1", "image"), _block("i2", "image")]
+    blocked = svc.save_template({"name": "两张图", "blocks": two, "platform_type": "qq_official"})
+    assert blocked["ok"] is False
+    assert [e["code"] for e in blocked["issues"] if e["severity"] == "error"] == ["media_limit"]
+    assert not any(t["name"] == "两张图" for t in svc.templates()["templates"])
+
+    one = svc.save_template(
+        {"name": "一张图", "blocks": [_block("i1", "image")], "platform_type": "qq_official"}
+    )
+    assert one["ok"] is True and "platform_type" not in one["template"]
+
+    normal = svc.save_template({"name": "普通两张图", "blocks": two, "platform_type": ""})
+    assert normal["ok"] is True
+
+
 def test_service_rule_target_template_and_official_fallback(make_service, clock):
     sink = SelectiveSink()
     svc = make_service(sink=sink)

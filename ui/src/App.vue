@@ -161,7 +161,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="app">
     <header class="topbar">
-      <div class="topbar-in">
+      <div class="topbar-in" :class="{ 'topbar-wide': ui.page === 'templates' }">
         <div class="brand">
           <span class="brand-logo"><Icon name="bolt" :size="16" /></span>
           <span class="brand-name">抖音消息搬运</span>
@@ -192,7 +192,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <main class="main">
+    <main class="main" :class="{ 'main-wide': ui.page === 'templates' }">
       <div v-if="store.preview && !previewHidden" class="preview-bar">
         <span>本地预览 · {{ store.previewKind === 'empty' ? '空数据' : '假数据' }}（不会发真实消息）</span>
         <button class="preview-close" type="button" aria-label="关闭预览提示" title="关闭提示" @click="previewHidden = true">

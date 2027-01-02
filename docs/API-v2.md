@@ -279,13 +279,14 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 ### `POST templates`（或 `PUT templates`）
 
-请求体：模板对象（或 `{ "template": {...} }`）。
+请求体：模板对象（或 `{ "template": {...} }`），可带 `platform_type`（如 `qq_official`，只用于这次保存的校验，不会写进模板本身）。
 
 - 新建：不带 `id`，或 `{ "preset": "video_card", "name": "我的视频卡" }`（从预设复制一份，积木 id 重新生成）。
 - 修改：带 `id`。
 - 内置默认模板不能修改（`detail` 会说明）。
 - 硬错误不保存：返回 `{ ok: false, detail: "模板没有保存，请先修正标红的问题", issues: [...], warnings: [...] }`。
 - 软警告允许保存：返回 `{ ok: true, detail: "模板已保存（有提示项，可以继续使用）", template, issues: [], warnings: [...] }`。
+- `platform_type` 为 `qq_official`（QQ 官方机器人）时，图片 + 视频总数超过 1 个会报 `media_limit` 硬错误并拒绝保存；不带时按设置里的「每批最多媒体数」校验。
 
 ### `POST templates/delete`
 
@@ -310,6 +311,7 @@ QQ 目标独立成资源，可以被多条规则引用、单独测试、单独�
 
 - 预览和实际发送走同一套渲染（`core/templates.py` 的 `render_template`）。
 - 有硬错误时 `fallback: true`，`rendered` 用内置默认模板渲染，方便看「回退后会是什么样」。
+- 消息模板页的两种示例消息：`{ "source_kind": "private" }`（私聊 · 视频分享）和 `{ "source_kind": "group", "group": "福利群", "nickname": "小红", "title": "", "desc": "大家好，这是群里的示例消息。", "link": "" }`（群聊 · 文字消息）。
 
 ---
 
