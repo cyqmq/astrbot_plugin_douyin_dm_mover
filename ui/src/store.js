@@ -18,6 +18,12 @@ export const store = reactive({
   templateLimits: {},
   rules: [],
   settings: {},
+  friends: [],
+  groups: [],
+  friendsLoaded: false,
+  groupsLoaded: false,
+  friendsError: '',
+  groupsError: '',
   pending: { items: [], count: 0 },
   tick: 0, // 每次轮询 +1，页面用它触发「最近动态」刷新
   busy: {},
@@ -119,6 +125,33 @@ export async function loadSettings() {
   return res
 }
 
+// 抖音好友 / 群聊（资源选择器用）：不进 refreshCore 的 Promise.all，未登录读取失败也不会污染 loadError
+export async function loadFriends(force = false) {
+  if (store.friendsLoaded && !force) return { ok: true, friends: store.friends }
+  const res = await apiGet('friends')
+  if (res.ok) {
+    store.friends = res.friends || []
+    store.friendsLoaded = true
+    store.friendsError = ''
+  } else {
+    store.friendsError = res.detail || '读取好友列表失败，请稍后再试'
+  }
+  return res
+}
+
+export async function loadGroups(force = false) {
+  if (store.groupsLoaded && !force) return { ok: true, groups: store.groups }
+  const res = await apiGet('groups')
+  if (res.ok) {
+    store.groups = res.groups || []
+    store.groupsLoaded = true
+    store.groupsError = ''
+  } else {
+    store.groupsError = res.detail || '读取群聊列表失败，请稍后再试'
+  }
+  return res
+}
+
 export async function loadPending() {
   const res = await apiGet('pending')
   if (res.ok) store.pending = { items: res.items || [], count: Number(res.count || 0) }
@@ -171,6 +204,19 @@ export function testTargetSend(payload) {
 }
 export function saveRules(rules, mode = 'enable') {
   return apiPost('rules', { rules, mode })
+}
+// 单条规则：新建 / 修改 / 删除 / 调整顺序 / 发测试消息
+export function saveRule(rule, mode = 'enable') {
+  return apiPost('rules/save', { rule, mode })
+}
+export function deleteRule(id) {
+  return apiPost('rules/delete', { id })
+}
+export function reorderRules(ids) {
+  return apiPost('rules/reorder', { ids })
+}
+export function testRule(id, targetId = '') {
+  return apiPost('rules/test', { id, target_id: targetId || '' })
 }
 export function saveTemplate(template) {
   return apiPost('templates', { template })

@@ -133,6 +133,203 @@ def validate_targets(
     return issues
 
 
+KEYWORD_MAX_COUNT = 10
+KEYWORD_MAX_LENGTH = 30
+
+
+def _keyword_issues(value: Any, label: str) -> list[str]:
+    """关键词列表校验（不传 / 空列表都算没问题）。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return [f"{label}格式不正确"]
+    out: list[str] = []
+    if len(value) > KEYWORD_MAX_COUNT:
+        out.append(f"{label}最多 {KEYWORD_MAX_COUNT} 个")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            out.append(f"{label}不能有空白项")
+        elif len(item.strip()) > KEYWORD_MAX_LENGTH:
+            out.append(f"{label}「{item.strip()[:10]}…」太长（最多 {KEYWORD_MAX_LENGTH} 个字）")
+    return out
+
+
+def validate_route_detail(
+    route: Any,
+    *,
+    platform_ids: set[str] | None = None,
+    targets: dict[str, TargetResource] | None = None,
+    templates: dict[str, Any] | None = None,
+    platform_types: dict[str, str] | None = None,
+    mode: str = "enable",
+    other_routes: list[Any] | None = None,
+) -> list[dict[str, str]]:
+    """单条规则的校验：返回 [{path, code, message}]，空列表 = 通过。
+
+    和 validate_routes 的区别：每条问题都带定位（path 指向规则草稿里的字段，界面据此把错误显示在对应输入框下面），
+    并且会检查「兜底规则唯一」（other_routes 是除这条以外的其它规则）。
+    mode="draft" 时允许停用的规则引用有问题的模板（只检查引用是否存在）。
+    """
+    data = _route_dict(route)
+    name = str(data.get("name") or "").strip()
+    out: list[dict[str, str]] = []
+
+    def add(path: str, code: str, message: str) -> None:
+        out.append({"path": path, "code": code, "message": message})
+
+    if not name:
+        add("name", "missing_name", "请填写规则名称")
+    elif len(name) > 60:
+        add("name", "name_too_long", "规则名称最多 60 个字")
+
+    if bool(data.get("fallback")):
+        rid = str(data.get("id") or "").strip()
+        for other in other_routes or []:
+            od = _route_dict(other)
+            if bool(od.get("fallback")) and str(od.get("id") or "").strip() != rid:
+                other_name = str(od.get("name") or "").strip() or "未命名规则"
+                add(
+                    "fallback",
+                    "fallback_duplicate",
+                    f"已经有兜底规则「{other_name}」了：一条兜底规则就够用了；要换兜底，先把原来那条的「兜底」取消再保存",
+                )
+                break
+
+    match = data.get("match") if isinstance(data.get("match"), dict) else {}
+    sources = match.get("sources") or []
+    if not isinstance(sources, list):
+        add("match.sources", "invalid_sources", "来源列表格式不正确")
+        sources = []
+    for i, s in enumerate(sources):
+        if not isinstance(s, dict) or s.get("kind") not in SOURCE_KINDS or not isinstance(s.get("id"), str):
+            add(f"match.sources[{i}]", "invalid_source", f"第 {i + 1} 个来源格式不正确（只能是好友或群聊）")
+    types = match.get("types") or []
+    if not isinstance(types, list):
+        add("match.types", "invalid_types", "消息类型列表格式不正确")
+        types = []
+    for i, t in enumerate(types):
+        if t not in MESSAGE_KINDS:
+            add(f"match.types[{i}]", "invalid_type", f"消息类型不正确：{t}")
+    for key, label, code in (
+        ("keywords_include", "包含关键词", "invalid_keywords"),
+        ("keywords_exclude", "排除关键词", "invalid_keywords"),
+    ):
+        kws = match.get(key)
+        if kws is None:
+            continue
+        if not isinstance(kws, list):
+            add(f"match.{key}", code, f"{label}格式不正确")
+            continue
+        if len(kws) > KEYWORD_MAX_COUNT:
+            add(f"match.{key}", "too_many_keywords", f"{label}最多 {KEYWORD_MAX_COUNT} 个")
+        for i, item in enumerate(kws):
+            if not isinstance(item, str) or not item.strip():
+                add(f"match.{key}[{i}]", code, f"{label}不能有空白项")
+            elif len(item.strip()) > KEYWORD_MAX_LENGTH:
+                add(
+                    f"match.{key}[{i}]",
+                    "keyword_too_long",
+                    f"{label}「{item.strip()[:10]}…」太长（最多 {KEYWORD_MAX_LENGTH} 个字）",
+                )
+
+    rule_targets = data.get("targets") or []
+    if not isinstance(rule_targets, list):
+        add("targets", "invalid_targets", "目标列表格式不正确")
+        rule_targets = []
+    if not rule_targets:
+        add("targets", "no_targets", "请至少添加一个转发目标")
+    seen_tids: set[str] = set()
+    seen_keys: set[tuple[str, str, str]] = set()
+    for i, t in enumerate(rule_targets):
+        base = f"targets[{i}]"
+        if not isinstance(t, dict):
+            add(base, "invalid_target", f"第 {i + 1} 个目标格式不正确")
+            continue
+        if "target_id" in t and not t.get("adapter_id"):
+            tid = str(t.get("target_id") or "").strip()
+            template_id = str(t.get("template_id") or "").strip()
+            if not tid:
+                add(base, "target_missing", f"第 {i + 1} 个目标缺少目标编号")
+                continue
+            if tid in seen_tids:
+                add(base, "target_duplicate", f"第 {i + 1} 个目标和前面的重复了，同一个目标只需要加一次")
+                continue
+            seen_tids.add(tid)
+            res = targets.get(tid) if targets is not None else None
+            if targets is not None and res is None:
+                add(base, "target_missing", f"第 {i + 1} 个目标找不到（可能已经删除），请重新选择")
+                continue
+            adapter = ""
+            label = tid
+            default_tpl = ""
+            if res is not None:
+                rdata = _target_dict(res)
+                label = _target_label(rdata)
+                adapter = str(rdata.get("adapter") or rdata.get("adapter_id") or "")
+                default_tpl = str(rdata.get("default_template_id") or "")
+                if bool(rdata.get("draft", False)) or not str(rdata.get("value") or "").strip():
+                    add(base, "target_draft", f"目标「{label}」还没填完（草稿目标不能用在规则里）")
+                elif not bool(rdata.get("enabled", True)):
+                    add(base, "target_disabled", f"目标「{label}」已停用，请先启用或换一个目标")
+                if adapter and platform_ids is not None and adapter not in platform_ids:
+                    add(base, "adapter_missing", f"目标「{label}」的平台「{adapter}」在 AstrBot 里不可用，请换一个目标")
+            effective = template_id or default_tpl
+            if template_id and templates is not None and template_id not in templates:
+                add(
+                    f"{base}.template_id",
+                    "template_missing",
+                    f"第 {i + 1} 个目标指定的模板不存在（可能已经删除），请重新选择",
+                )
+            elif effective and templates is not None and effective in templates and mode != "draft":
+                tpl = templates.get(effective)
+                ptype = str((platform_types or {}).get(adapter) or "")
+                errors, _warnings = split_issues(validate_template(tpl, platform_type=ptype, require_name=False))
+                tpl_name = str(_target_dict(tpl).get("name") or effective)
+                for err in errors:
+                    add(
+                        f"{base}.template_id" if template_id else base,
+                        str(err.get("code") or "template_invalid"),
+                        f"模板「{tpl_name}」不能用：{err.get('message', '')}",
+                    )
+            continue
+
+        # 旧式内嵌目标（没有目标资源时的兼容写法）
+        adapter_id = str(t.get("adapter_id") or "").strip()
+        kind = str(t.get("kind") or "").strip()
+        target_id = str(t.get("target_id") or "").strip()
+        if not adapter_id:
+            add(base, "adapter_missing", f"第 {i + 1} 个目标缺少平台")
+        elif platform_ids is not None and adapter_id not in platform_ids:
+            add(base, "adapter_missing", f"第 {i + 1} 个目标的平台「{adapter_id}」在 AstrBot 里不可用")
+        if kind not in TARGET_KINDS:
+            add(base, "invalid_target_kind", f"第 {i + 1} 个目标的类型不正确（只能是群聊或私聊）")
+        if not target_id:
+            add(base, "target_missing", f"第 {i + 1} 个目标缺少群号或 QQ 号")
+        elif not target_id.isdigit():
+            add(base, "target_invalid", f"第 {i + 1} 个目标的群号 / QQ 号只能是数字")
+        key = (adapter_id, kind, target_id)
+        if adapter_id and kind and target_id:
+            if key in seen_keys:
+                add(base, "target_duplicate", f"第 {i + 1} 个目标和前面的重复了，同一个目标只需要加一次")
+            seen_keys.add(key)
+        template_id = str(t.get("template_id") or "").strip()
+        if template_id and templates is not None:
+            if template_id not in templates:
+                add(f"{base}.template_id", "template_missing", f"第 {i + 1} 个目标指定的模板不存在（可能已经删除）")
+            elif mode != "draft":
+                tpl = templates.get(template_id)
+                ptype = str((platform_types or {}).get(adapter_id) or "")
+                errors, _warnings = split_issues(validate_template(tpl, platform_type=ptype, require_name=False))
+                tpl_name = str(_target_dict(tpl).get("name") or template_id)
+                for err in errors:
+                    add(
+                        f"{base}.template_id",
+                        str(err.get("code") or "template_invalid"),
+                        f"模板「{tpl_name}」不能用：{err.get('message', '')}",
+                    )
+    return out
+
+
 def _check_target(
     target: Any,
     name: str,
@@ -234,7 +431,8 @@ def validate_routes(
             issues.append(f"规则「{name}」的来源列表格式不正确")
             sources = []
         for s in sources:
-            if not isinstance(s, dict) or s.get("kind") not in SOURCE_KINDS or not str(s.get("id") or "").strip():
+            # id 为空串 = 这一类全部（所有私聊 / 所有群聊），合法；id 必须是文字
+            if not isinstance(s, dict) or s.get("kind") not in SOURCE_KINDS or not isinstance(s.get("id"), str):
                 issues.append(f"规则「{name}」的来源格式不正确")
         types = match.get("types") or []
         if not isinstance(types, list):
@@ -243,6 +441,9 @@ def validate_routes(
         for t in types:
             if t not in MESSAGE_KINDS:
                 issues.append(f"规则「{name}」的消息类型不正确：{t}")
+        for key, label in (("keywords_include", "包含关键词"), ("keywords_exclude", "排除关键词")):
+            for msg in _keyword_issues(match.get(key), label):
+                issues.append(f"规则「{name}」的{msg}")
 
         rule_targets = data.get("targets") or []
         if not isinstance(rule_targets, list):

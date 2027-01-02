@@ -146,11 +146,21 @@ def test_convert_routes():
     assert r1["name"] == "视频卡片 → 福利群"
     assert r1["enabled"] is True
     assert r1["fallback"] is False
-    assert r1["match"] == {"sources": [{"kind": "private", "id": "u1"}], "types": ["video_card"]}
+    assert r1["match"] == {
+        "sources": [{"kind": "private", "id": "u1"}],
+        "types": ["video_card"],
+        "keywords_include": [],
+        "keywords_exclude": [],
+    }
     assert r1["targets"] == [_ref("111", TPL_FLAT), _ref("222", TPL_FLAT)]
 
     r2 = by_id["route_2"]
-    assert r2["match"] == {"sources": [{"kind": "group", "id": "g1"}], "types": ["image"]}
+    assert r2["match"] == {
+        "sources": [{"kind": "group", "id": "g1"}],
+        "types": ["image"],
+        "keywords_include": [],
+        "keywords_exclude": [],
+    }
     assert r2["targets"] == [_ref("333")]
 
     # 旧规则级 template_card → 模板引用；停用模板卡 / 缺卡 / 不存在的卡 → 用默认模板
@@ -160,7 +170,7 @@ def test_convert_routes():
 
     fb = by_id["route_fallback"]
     assert fb["fallback"] is True
-    assert fb["match"] == {"sources": [], "types": []}
+    assert fb["match"] == {"sources": [], "types": [], "keywords_include": [], "keywords_exclude": []}
     assert fb["targets"] == [_ref("999")]
 
     joined = "\n".join(warnings)

@@ -39,6 +39,8 @@ from ..core.model import (
     TargetRef,
     TargetResource,
     Template,
+    new_id,
+    target_key_of,
 )
 from ..core.templates import (
     DEFAULT_TEMPLATE_ID,
@@ -53,7 +55,12 @@ from ..core.templates import (
     template_from_preset,
     validate_template,
 )
-from ..core.validate import validate_routes, validate_settings, validate_target
+from ..core.validate import (
+    validate_route_detail,
+    validate_routes,
+    validate_settings,
+    validate_target,
+)
 from ..delivery.health import TargetHealth
 from ..delivery.queue import DeliveryQueue
 from ..delivery.sender import TEXT_PER_MESSAGE, AstrBotQqSink
@@ -650,7 +657,11 @@ class MoverService:
                 )
                 if res is None:
                     res = TargetResource(
-                        id=target_resource_id(adapter, kind, value), adapter=adapter, kind=kind, value=value
+                        id=target_resource_id(adapter, kind, value),
+                        adapter=adapter,
+                        kind=kind,
+                        value=value,
+                        display_name=str(t.get("display_name") or "").strip(),
                     )
                     created.append(res)
                 new_targets.append({"target_id": res.id, "template_id": str(t.get("template_id") or "").strip()})
@@ -723,6 +734,225 @@ class MoverService:
         for key in old_keys - new_keys:
             self.limiter.forget_target(key)
         return {"ok": True, "detail": f"已保存 {len(saved)} 条规则，立即生效", "issues": []}
+
+    # ------------------------------------------------------------------
+    # 规则（单条保存 / 删除 / 排序 / 测试发送）
+    # ------------------------------------------------------------------
+    def _source_state(self) -> str:
+        try:
+            status = self.source.status()
+        except Exception:  # noqa: BLE001 - 读不到状态按未登录处理
+            return "stopped"
+        return str(getattr(status, "state", "") or "stopped")
+
+    @staticmethod
+    def _error_result(errors: list[dict[str, str]], detail: str = "规则没有保存，请检查下面的问题") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "detail": detail,
+            "issues": [str(e.get("message") or "") for e in errors],
+            "errors": errors,
+        }
+
+    def save_rule(self, raw: Any, *, mode: str = "enable") -> dict[str, Any]:
+        """新建或修改一条规则（单条保存）。
+
+        - 没有 id = 新建；带 id 且已存在 = 修改；带 id 但不存在 = 新建（用这个 id）。
+        - 只校验这一条规则；失败返回 errors: [{path, code, message}]（path 指向规则草稿里的字段）。
+        - 停用的规则按草稿校验（模板问题先不拦）；兜底规则自动排在最后；兜底只能有一条。
+        """
+        if not isinstance(raw, dict):
+            return self._error_result([{"path": "", "code": "invalid", "message": "规则格式不正确"}])
+        pt = self._platform_types()
+        platform_ids = set(pt) or None
+        data = copy.deepcopy(raw)
+        rid = str(data.get("id") or "").strip()
+        if not rid:
+            data["id"] = new_id("route")
+        data["id"] = str(data["id"])
+        data["name"] = str(data.get("name") or "").strip()
+        data["enabled"] = bool(data.get("enabled", True))
+        data["fallback"] = bool(data.get("fallback", False))
+        created = self._normalize_inline_targets([data])
+        combined = dict(self._targets)
+        for res in created:
+            combined[res.id] = res
+        enabled = bool(data.get("enabled", True))
+        mode_norm = "draft" if str(mode or "").lower() == "draft" or not enabled else "enable"
+        errors = validate_route_detail(
+            data,
+            platform_ids=platform_ids,
+            targets=combined,
+            templates=self._templates,
+            platform_types=pt,
+            mode=mode_norm,
+            other_routes=[r.to_dict() for r in self._routes if r.id != data["id"]],
+        )
+        if errors:
+            return self._error_result(errors)
+        if created:
+            try:
+                saved_targets = self.config.save_targets(
+                    list(self._targets.values()) + created, platform_ids=platform_ids, platform_types=pt
+                )
+            except ConfigError as exc:
+                return {"ok": False, "detail": "规则没有保存，请检查下面的问题", "issues": exc.issues, "errors": []}
+            with self._lock:
+                self._targets = {t.id: t for t in saved_targets}
+                combined = dict(self._targets)
+        items: list[dict[str, Any]] = [r.to_dict() for r in self._routes]
+        is_new = True
+        for i, item in enumerate(items):
+            if str(item.get("id") or "") == data["id"]:
+                items[i] = data
+                is_new = False
+                break
+        if is_new:
+            items.append(data)
+        # 兜底规则固定在最后（稳定排序，普通规则之间保持原有顺序）
+        items.sort(key=lambda r: bool(r.get("fallback")) if isinstance(r, dict) else False)
+        try:
+            saved = self.config.save_routes(
+                items,
+                platform_ids=platform_ids,
+                targets=combined,
+                templates=self._templates,
+                platform_types=pt,
+                mode=mode_norm,
+                validate=False,
+            )
+        except ConfigError as exc:
+            return {"ok": False, "detail": "规则没有保存，请检查下面的问题", "issues": exc.issues, "errors": []}
+        except Exception:
+            logger.exception("[douyin_mover] 保存规则失败")
+            return {"ok": False, "detail": "保存规则失败，请稍后再试", "issues": [], "errors": []}
+        with self._lock:
+            old = self._routes
+            self._routes = saved
+        old_keys = {policy.target_key(t) for r in old for t in r.targets}
+        new_keys = {policy.target_key(t) for r in saved for t in r.targets}
+        for key in old_keys - new_keys:
+            self.limiter.forget_target(key)
+        saved_rule = next((r.to_dict() for r in saved if r.id == data["id"]), None)
+        detail = "新规则已保存，立即生效" if is_new else "规则已保存，立即生效"
+        if data["fallback"]:
+            detail += "（兜底规则固定排在最后）"
+        elif not enabled:
+            detail = "规则已保存（当前是停用状态，不会转发）"
+        return {
+            "ok": True,
+            "detail": detail,
+            "rule": saved_rule,
+            "rules": [r.to_dict() for r in saved],
+            "issues": [],
+            "errors": [],
+        }
+
+    def delete_rule(self, rule_id: Any) -> dict[str, Any]:
+        """删除一条规则。"""
+        rid = str(rule_id or "").strip()
+        if not rid:
+            return {"ok": False, "detail": "请告诉我要删除哪条规则", "issues": ["缺少规则编号"]}
+        if not any(r.id == rid for r in self._routes):
+            return {"ok": False, "detail": "找不到这条规则（可能已经删除）", "issues": ["找不到这条规则（可能已经删除）"]}
+        pt = self._platform_types()
+        items = [r.to_dict() for r in self._routes if r.id != rid]
+        try:
+            saved = self.config.save_routes(
+                items,
+                platform_ids=set(pt) or None,
+                targets=self._targets,
+                templates=self._templates,
+                platform_types=pt,
+                mode="enable",
+                validate=False,
+            )
+        except Exception:
+            logger.exception("[douyin_mover] 删除规则失败")
+            return {"ok": False, "detail": "删除规则失败，请稍后再试", "issues": []}
+        with self._lock:
+            old = self._routes
+            self._routes = saved
+        old_keys = {policy.target_key(t) for r in old for t in r.targets}
+        new_keys = {policy.target_key(t) for r in saved for t in r.targets}
+        for key in old_keys - new_keys:
+            self.limiter.forget_target(key)
+        return {"ok": True, "detail": "规则已删除", "rules": [r.to_dict() for r in saved]}
+
+    def reorder_rules(self, ids: Any) -> dict[str, Any]:
+        """按 ids 的顺序重排规则；兜底规则必须在最后（否则拒绝）。"""
+        if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+            return {"ok": False, "detail": "规则顺序没有保存", "issues": ["规则顺序格式不正确"]}
+        cur = [r.id for r in self._routes]
+        if len(ids) != len(cur) or sorted(ids) != sorted(cur):
+            return {"ok": False, "detail": "规则列表已经变了，请刷新后再调整顺序", "issues": ["规则列表已经变了，请刷新后再调整顺序"]}
+        by_id = {r.id: r for r in self._routes}
+        ordered = [by_id[i] for i in ids]
+        fb_pos = [i for i, r in enumerate(ordered) if r.fallback]
+        if fb_pos and fb_pos[-1] != len(ordered) - 1:
+            return {"ok": False, "detail": "兜底规则必须排在最后", "issues": ["兜底规则必须排在最后，不能移到其它规则前面"]}
+        if ids == cur:
+            return {"ok": True, "detail": "规则顺序没有变化", "rules": [r.to_dict() for r in ordered]}
+        pt = self._platform_types()
+        try:
+            saved = self.config.save_routes(
+                [r.to_dict() for r in ordered],
+                platform_ids=set(pt) or None,
+                targets=self._targets,
+                templates=self._templates,
+                platform_types=pt,
+                mode="enable",
+                validate=False,
+            )
+        except Exception:
+            logger.exception("[douyin_mover] 调整规则顺序失败")
+            return {"ok": False, "detail": "规则顺序没有保存，请稍后再试", "issues": []}
+        with self._lock:
+            self._routes = saved
+        return {"ok": True, "detail": "规则顺序已保存，立即生效", "rules": [r.to_dict() for r in saved]}
+
+    def test_rule(self, rule_id: Any, target_id: Any = "") -> dict[str, Any]:
+        """按规则给它的目标发测试消息（未登录抖音时不真发；只发这条规则当前能发出去的目标）。"""
+        rid = str(rule_id or "").strip()
+        rule = next((r for r in self._routes if r.id == rid), None)
+        if rule is None:
+            return {"ok": False, "detail": "找不到这条规则（可能已经删除）"}
+        if self._source_state() != "online":
+            return {"ok": False, "detail": "还没有登录抖音，登录后才能测试发送"}
+        refs = list(rule.target_refs)
+        tid = str(target_id or "").strip()
+        if tid:
+            refs = [t for t in refs if t.target_id == tid]
+            if not refs:
+                return {"ok": False, "detail": "这条规则里没有这个目标"}
+        resolved: list[TargetRef] = []
+        seen: set[str] = set()
+        for ref in refs:
+            res = self._targets.get(ref.target_id)
+            if res is None or res.is_draft() or not res.enabled:
+                continue
+            tref = res.ref()
+            key = target_key_of(tref)
+            if key in seen:
+                continue
+            seen.add(key)
+            resolved.append(tref)
+        if not resolved:
+            return {"ok": False, "detail": "这条规则现在没有能发送的目标（目标不存在、未填完或已停用），请先改好规则再测试"}
+        text = f"这是一条来自「抖音消息搬运」的测试消息（规则「{rule.name}」），收到说明可以正常转发。"
+        sent = 0
+        failures: list[str] = []
+        for tref in resolved:
+            try:
+                self.sink.send(tref, RenderedMessage(text=text))
+                sent += 1
+            except Exception as exc:  # noqa: BLE001 - 发送失败转为中文提示
+                failures.append(f"{self._target_label(tref)}：{error_text(exc)}")
+        if failures:
+            detail = f"已发到 {sent} 个目标，{len(failures)} 个失败：" + "；".join(failures)
+            return {"ok": False, "detail": detail, "sent": sent, "failed": len(failures)}
+        names = "、".join(self._target_label(t) for t in resolved)
+        return {"ok": True, "detail": f"测试消息已发到 {names}，请到那边看看收到没有。", "sent": sent, "failed": 0}
 
     # ------------------------------------------------------------------
     # 目标资源

@@ -35,7 +35,8 @@ def matched_conditions(route: Route, msg: IncomingMessage) -> list[str] | None:
     match = route.match
     matched: list[str] = []
     if match.sources:
-        ok = any(s.kind == msg.source.kind and s.id == msg.source.chat_id for s in match.sources)
+        # id 为空 = 这一类全部（所有私聊 / 所有群聊）
+        ok = any(s.kind == msg.source.kind and (not s.id or s.id == msg.source.chat_id) for s in match.sources)
         if not ok:
             return None
         matched.append("来源")
@@ -43,6 +44,16 @@ def matched_conditions(route: Route, msg: IncomingMessage) -> list[str] | None:
         if msg.kind not in match.types:
             return None
         matched.append("类型")
+    include = [k for k in (match.keywords_include or []) if str(k or "").strip()]
+    exclude = [k for k in (match.keywords_exclude or []) if str(k or "").strip()]
+    if include or exclude:
+        # 只看消息文字（正文 / 标题 / 链接），不区分大小写
+        haystack = "\n".join([msg.text or "", msg.title or "", msg.link or ""]).lower()
+        if include and not any(str(k).strip().lower() in haystack for k in include):
+            return None
+        if exclude and any(str(k).strip().lower() in haystack for k in exclude):
+            return None
+        matched.append("关键词")
     return matched
 
 

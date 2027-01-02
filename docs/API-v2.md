@@ -116,7 +116,9 @@
       "fallback": false,
       "match": {
         "sources": [{ "kind": "private", "id": "123456789" }],
-        "types": ["video_card"]
+        "types": ["video_card"],
+        "keywords_include": ["福利"],
+        "keywords_exclude": ["广告"]
       },
       "targets": [
         { "target_id": "tgt_893a2ba217", "template_id": "tpl_5b36c8d490" },
@@ -129,20 +131,94 @@
 
 - `targets` 每一项是「目标资源引用」：`target_id` 是 `targets` 接口里的目标 `id`；`template_id` 是这条规则给这个目标用的模板（空 = 用目标自己的默认模板，再没有就用内置默认模板）。同一个目标在不同规则里可以用不同模板。
 - `match.sources`：空 = 所有来源；`kind` 为 `private`（好友 uid）或 `group`（抖音群 id）。
+  - `id` 为空串 `""` 表示「这一类的全部」：`{ "kind": "private", "id": "" }` = 所有私聊，`{ "kind": "group", "id": "" }` = 所有群聊。
 - `match.types`：空 = 所有类型；取值 `text` / `image` / `video_card` / `emoji` / `voice` / `other`。
-- `fallback: true` 为兜底规则：仅当没有普通规则命中时使用；保存时后端会把兜底规则稳定排到数组最后（普通规则之间保持原有顺序，多个兜底之间保持原有顺序）。界面把兜底固定显示在最后、不提供上下移。
+- `match.keywords_include` / `match.keywords_exclude`：关键词，默认空数组。每个关键词最多 30 个字、每边最多 10 个（保存时去掉首尾空白、去重）。
+  - 只对消息里的文字（正文、标题、链接）做「包含」判断，不区分大小写：设了「包含」就要包含其中任一个才算命中；设了「排除」就不能包含其中任何一个。
+  - 只设了「包含」时，纯图片、表情这类没有文字的消息不会命中；只设了「排除」时，没有文字的消息不受影响。
+- `fallback: true` 为兜底规则：仅当没有普通规则命中时使用；**兜底规则只能有一条**，保存时后端会把兜底规则稳定排到数组最后（普通规则之间保持原有顺序）。界面把兜底固定显示在最后、不提供上下移。
 - 数组顺序即普通规则的匹配顺序；一条消息可以命中多条普通规则（都会转发）。
 - 目标资源被停用（`enabled: false`）后，引用它的规则不会把它解析成发送目标（这条规则可能就没有可发的目标了，消息记为「没有规则命中」跳过）。
 
-### `POST rules`（或 `PUT rules`）
+### `POST rules/save`（或 `PUT`）—— 新建 / 修改单条规则
+
+请求体 `{ "rule": { ...规则字段... }, "mode": "enable" }`（也可以直接把规则字段当请求体）。
+
+- 没有 `id` = 新建（后端生成 `route_xxx`）；带 `id` 且已存在 = 修改（留在原来的位置）；带 `id` 但不存在 = 新建并沿用这个 `id`。
+- **只校验这一条规则**，其它规则有问题不会挡住它。
+- `mode`：`"enable"`（默认）= 启用规则，做完整校验（包括：引用的模板必须通过硬校验，并按目标所在平台校验，QQ 官方机器人媒体数锁 1）；`"draft"` = 存草稿，模板问题先不拦，只检查引用是否存在。规则本身 `enabled: false` 时按 `"draft"` 校验。
+- 保存成功返回：
+
+```json
+{
+  "ok": true,
+  "detail": "新规则已保存，立即生效",
+  "rule": { "...保存后的这一条规则..." },
+  "rules": [ "...全部规则（兜底规则在最后）..." ],
+  "issues": [],
+  "errors": []
+}
+```
+
+  - 修改时 `detail` 是「规则已保存，立即生效」；新建时是「新规则已保存，立即生效」。
+  - 兜底规则 `detail` 末尾会加「（兜底规则固定排在最后）」；停用的规则 `detail` 是「规则已保存（当前是停用状态，不会转发）」。
+  - 新建的规则会插在兜底规则前面；修改的规则留在原来的位置。
+
+- 校验不通过返回 `{ ok: false, detail: "规则没有保存，请检查下面的问题", issues: ["中文问题…"], errors: [{ path, code, message }] }`，原规则不变。
+  - `issues` 是 `errors` 里的 `message` 列表（给只需要文字的调用方用）。
+  - `errors[].path` 指向规则草稿里的字段（如 `name`、`fallback`、`match.sources[0]`、`match.keywords_include[1]`、`targets[0]`、`targets[0].template_id`），界面据此把错误显示在对应输入框下面；`message` 是可以直接给用户看的中文。
+  - `errors[].code` 取值：
+
+| code | 含义 |
+|---|---|
+| `missing_name` / `name_too_long` | 规则名称为空 / 超过 60 个字 |
+| `fallback_duplicate` | 已经有另一条兜底规则（会说出是哪一条） |
+| `invalid_sources` / `invalid_source` | 来源列表 / 某一个来源格式不对 |
+| `invalid_types` / `invalid_type` | 消息类型列表 / 某一个类型不对 |
+| `invalid_keywords` / `too_many_keywords` / `keyword_too_long` | 关键词格式不对 / 超过 10 个 / 某个超过 30 个字 |
+| `invalid_targets` / `no_targets` / `invalid_target` | 目标列表格式不对 / 一个目标都没有 / 某一项格式不对 |
+| `target_missing` / `target_duplicate` | 目标找不到 / 同一个目标加了两次 |
+| `target_draft` / `target_disabled` | 目标是草稿（还没填完）/ 目标已停用 |
+| `adapter_missing` | 目标所在平台在 AstrBot 里不可用 |
+| `template_missing` / `template_invalid` | 指定的模板不存在 / 模板不能用（`message` 里带具体原因） |
+| `media_limit` | 模板里的图片/视频数超过平台上限（如 QQ 官方机器人每条消息最多 1 个） |
+| `invalid_target_kind` / `target_invalid` | 旧式内嵌目标的类型不对 / 群号、QQ 号不是数字 |
+
+- 兼容旧写法：目标直接写 `{ "adapter_id", "kind", "target_id", "display_name", "template_id" }`（内嵌目标）时，后端按「平台 + 类型 + 编号」复用已有的目标资源，没有就自动新建一个（`display_name` 作为目标的显示名），规则保存成目标资源引用；校验不通过时不会新建目标。
+- 手动填写的目标在界面里先以这种内嵌写法留在草稿里，点保存时才变成正式的目标资源。
+
+### `POST rules/delete`
+
+请求体 `{ "id": "route_xxx" }`，返回 `{ ok, detail, rules }`（`rules` 是删除后的全部规则）。被目标、模板引用的东西不会跟着删除。找不到这条规则时返回 `{ ok: false, detail: "找不到这条规则（可能已经删除）", issues: [...] }`。
+
+### `POST rules/reorder`
+
+请求体 `{ "ids": ["r1", "r2", "r3"] }`（也可以写成 `{ "order": [...] }`），`ids` 必须是当前全部规则 id 的一个排列。
+
+- 成功返回 `{ ok: true, detail: "规则顺序已保存，立即生效", rules }`；顺序没变时 `detail` 是「规则顺序没有变化」。
+- id 集合对不上返回 `{ ok: false, detail: "规则列表已经变了，请刷新后再调整顺序", issues: [...] }`。
+- 有兜底规则但没排在最后返回 `{ ok: false, detail: "兜底规则必须排在最后", issues: [...] }`。
+
+### `POST rules/test` —— 给规则的目标发测试消息
+
+请求体 `{ "id": "route_xxx", "target_id": "" }`（`target_id` 可省略；填了只发这一个目标）。
+
+- 成功返回 `{ ok: true, detail: "测试消息已发到 福利群，请到那边看看收到没有。", sent, failed: 0 }`。
+- 规则有多个可用目标时每个都发一条；有失败返回 `{ ok: false, detail: "已发到 1 个目标，1 个失败：通知群：原因", sent, failed }`。
+- 没有登录抖音返回 `{ ok: false, detail: "还没有登录抖音，登录后才能测试发送" }`。
+- 规则没有能发送的目标（目标不存在、未填完或已停用）返回 `{ ok: false, detail: "这条规则现在没有能发送的目标（目标不存在、未填完或已停用），请先改好规则再测试" }`。
+- 测试消息文本：`这是一条来自「抖音消息搬运」的测试消息（规则「规则名」），收到说明可以正常转发。`
+
+### `POST rules`（或 `PUT rules`）—— 整体替换（兼容保留）
 
 请求体 `{ "rules": [ ... ], "mode": "enable" }`，整体替换。
 
-- `mode`：`"enable"`（默认）= 启用规则，做完整校验（包括：引用的模板必须通过硬校验，并按目标所在平台校验，QQ 官方机器人媒体数锁 1）；`"draft"` = 存草稿，模板问题先不拦，只检查引用是否存在。
-- 校验不通过返回 `{ ok: false, detail: "规则没有保存，请检查下面的问题", issues: ["中文问题…"] }`，原规则不变。
-- 校验内容：id 唯一、来源/类型取值合法、目标资源存在且不是草稿、没有停用、模板存在且（启用时）通过硬校验。
+- `mode` 同上；校验不通过返回 `{ ok: false, detail: "规则没有保存，请检查下面的问题", issues: ["中文问题…"] }`，原规则不变。
+- 校验内容：id 唯一、来源/类型取值合法、目标资源存在且不是草稿、没有停用、模板存在且（启用时）通过硬校验、兜底规则只有一条。
 - 保存成功后返回的规则顺序里，兜底规则一定排在最后。
-- 兼容旧写法：目标直接写 `{ "adapter_id", "kind", "target_id" }`（内嵌目标）时，后端按「平台 + 类型 + 编号」自动生成（或复用已有的）目标资源，规则保存成目标资源引用。
+- 新的界面只用 `rules/save`、`rules/delete`、`rules/reorder`、`rules/test` 这四个单条接口；这个整体接口留给脚本或旧调用方。
+
+> 本地预览（`ui/mock/server.py`）用同一套字段和返回结构模拟了这四个接口（含校验、`errors`、内嵌目标自动建资源、兜底唯一）；假数据下 `rules/test` 不会真的发送，只写一条记录，目标编号为 `123456789` 的通知群会模拟发送失败。
 
 ---
 

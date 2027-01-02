@@ -28,7 +28,11 @@ ROUTE_TABLE: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("account/logout", ("POST",), "post_account_logout", "退出抖音登录"),
     ("account/reconnect", ("POST",), "post_account_reconnect", "重新连接抖音"),
     ("rules", ("GET",), "get_rules", "读取搬运规则"),
-    ("rules", ("POST", "PUT"), "put_rules", "保存搬运规则"),
+    ("rules", ("POST", "PUT"), "put_rules", "保存搬运规则（整体替换）"),
+    ("rules/save", ("POST", "PUT"), "post_rule_save", "新建或修改一条搬运规则"),
+    ("rules/delete", ("POST",), "post_rule_delete", "删除搬运规则"),
+    ("rules/reorder", ("POST",), "post_rule_reorder", "调整搬运规则顺序"),
+    ("rules/test", ("POST",), "post_rule_test", "给规则的目标发测试消息"),
     ("targets", ("GET",), "get_targets", "读取 QQ 目标"),
     ("targets", ("POST", "PUT"), "put_target", "保存 QQ 目标"),
     ("targets/delete", ("POST",), "post_target_delete", "删除 QQ 目标"),
@@ -94,6 +98,26 @@ def _build_handlers(service: Any) -> dict[str, Any]:
     async def put_rules() -> dict[str, Any]:
         body = await _json_body()
         return _safe(lambda: service.save_rules(body.get("rules"), mode=str(body.get("mode") or "enable")))
+
+    async def post_rule_save() -> dict[str, Any]:
+        body = await _json_body()
+        raw = body.get("rule") if isinstance(body.get("rule"), dict) else body
+        return _safe(lambda: service.save_rule(raw, mode=str(body.get("mode") or "enable")))
+
+    async def post_rule_delete() -> dict[str, Any]:
+        body = await _json_body()
+        return _safe(lambda: service.delete_rule(body.get("id") or body.get("rule_id")))
+
+    async def post_rule_reorder() -> dict[str, Any]:
+        body = await _json_body()
+        ids = body.get("ids") if body.get("ids") is not None else body.get("order")
+        return _safe(lambda: service.reorder_rules(ids))
+
+    async def post_rule_test() -> dict[str, Any]:
+        body = await _json_body()
+        return await _call(
+            lambda: service.test_rule(body.get("id") or body.get("rule_id"), body.get("target_id") or "")
+        )
 
     async def get_targets() -> dict[str, Any]:
         return _safe(service.targets)
@@ -214,6 +238,10 @@ def _build_handlers(service: Any) -> dict[str, Any]:
         "post_account_reconnect": post_account_reconnect,
         "get_rules": get_rules,
         "put_rules": put_rules,
+        "post_rule_save": post_rule_save,
+        "post_rule_delete": post_rule_delete,
+        "post_rule_reorder": post_rule_reorder,
+        "post_rule_test": post_rule_test,
         "get_targets": get_targets,
         "put_target": put_target,
         "post_target_delete": post_target_delete,

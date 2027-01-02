@@ -69,7 +69,7 @@ def route_dict(rid="r1", name="全部消息 → 福利群", targets=None, match=
         "name": name,
         "enabled": True,
         "fallback": False,
-        "match": match or {"sources": [], "types": []},
+        "match": match or {"sources": [], "types": [], "keywords_include": [], "keywords_exclude": []},
         "targets": targets if targets is not None else [dict(GROUP)],
     }
     data.update(extra)
@@ -730,6 +730,11 @@ def test_api_registers_all_routes():
         ("douyin_dm_mover/rules", "GET"),
         ("douyin_dm_mover/rules", "PUT"),
         ("douyin_dm_mover/rules", "POST"),
+        ("douyin_dm_mover/rules/save", "POST"),
+        ("douyin_dm_mover/rules/save", "PUT"),
+        ("douyin_dm_mover/rules/delete", "POST"),
+        ("douyin_dm_mover/rules/reorder", "POST"),
+        ("douyin_dm_mover/rules/test", "POST"),
         ("douyin_dm_mover/targets", "GET"),
         ("douyin_dm_mover/targets", "PUT"),
         ("douyin_dm_mover/targets", "POST"),

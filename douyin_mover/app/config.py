@@ -215,19 +215,27 @@ class ConfigStore:
         templates: dict[str, Template] | None = None,
         platform_types: dict[str, str] | None = None,
         mode: str = "enable",
+        validate: bool = True,
     ) -> list[Route]:
-        """校验并保存规则（整体替换）；校验不通过抛 ConfigError。"""
+        """校验并保存规则（整体替换）；校验不通过抛 ConfigError。
+
+        validate=False：跳过整表校验，只解析并写入（用于「单条规则保存 / 删除 / 排序」——
+        调用方已经单独校验过被改的那一条，其它规则原样保留，不因为它们此刻有问题就连带保存失败）。
+        """
         raw = [r.to_dict() if isinstance(r, Route) else r for r in (routes or [])] if isinstance(routes, list) else routes
-        issues = validate_routes(
-            raw,
-            platform_ids,
-            targets=targets,
-            templates=templates,
-            platform_types=platform_types,
-            mode=mode,
-        )
-        if issues:
-            raise ConfigError(issues)
+        if validate:
+            issues = validate_routes(
+                raw,
+                platform_ids,
+                targets=targets,
+                templates=templates,
+                platform_types=platform_types,
+                mode=mode,
+            )
+            if issues:
+                raise ConfigError(issues)
+        elif not isinstance(raw, list):
+            raise ConfigError(["规则列表格式不正确"])
         parsed: list[Route] = []
         for item in raw:
             route = Route.from_dict(item)

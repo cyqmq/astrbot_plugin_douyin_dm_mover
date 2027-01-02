@@ -24,6 +24,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -561,7 +562,12 @@ def initial_state() -> dict:
                 "name": "阿明的私信 → 福利群",
                 "enabled": True,
                 "fallback": False,
-                "match": {"sources": [{"kind": "private", "id": "1001"}], "types": ["video_card", "text"]},
+                "match": {
+                    "sources": [{"kind": "private", "id": "1001"}],
+                    "types": ["video_card", "text"],
+                    "keywords_include": [],
+                    "keywords_exclude": [],
+                },
                 "targets": [{"target_id": "tgt_893a2ba217", "template_id": "tpl_video"}],
             },
             {
@@ -569,7 +575,12 @@ def initial_state() -> dict:
                 "name": "抖音福利群 → 官方测试群",
                 "enabled": True,
                 "fallback": False,
-                "match": {"sources": [{"kind": "group", "id": "2001"}], "types": []},
+                "match": {
+                    "sources": [{"kind": "group", "id": "2001"}],
+                    "types": [],
+                    "keywords_include": [],
+                    "keywords_exclude": [],
+                },
                 "targets": [{"target_id": "tgt_5c1d2e3f4a", "template_id": "tpl_group"}],
             },
             {
@@ -577,7 +588,7 @@ def initial_state() -> dict:
                 "name": "其它消息兜底",
                 "enabled": True,
                 "fallback": True,
-                "match": {"sources": [], "types": []},
+                "match": {"sources": [], "types": [], "keywords_include": [], "keywords_exclude": []},
                 "targets": [{"target_id": "tgt_d80d7ff70f", "template_id": ""}],
             },
         ],
@@ -1137,6 +1148,366 @@ class MockState:
         with self.lock:
             self.state["rules"] = copy.deepcopy(ordered)
         return {"ok": True, "detail": f"已保存 {len(ordered)} 条规则，立即生效", "issues": []}
+
+    def _rule_errors(
+        self, r: dict, *, exclude_id: str = "", mode: str = "enable", extra_targets: list[dict] | None = None
+    ) -> list[dict]:
+        """单条规则校验（和真实后端 validate_route_detail 一致）：返回 [{path, code, message}]。"""
+        errors: list[dict] = []
+
+        def add(path: str, code: str, message: str) -> None:
+            errors.append({"path": path, "code": code, "message": message})
+
+        name = str(r.get("name") or "").strip()
+        if not name:
+            add("name", "missing_name", "请填写规则名称")
+        elif len(name) > 60:
+            add("name", "name_too_long", "规则名称最多 60 个字")
+        rid = str(r.get("id") or "").strip()
+        if bool(r.get("fallback")):
+            other = next(
+                (x for x in self.state["rules"] if x.get("fallback") and str(x.get("id") or "") != (exclude_id or rid)),
+                None,
+            )
+            if other is not None:
+                add(
+                    "fallback",
+                    "fallback_duplicate",
+                    f"已经有兜底规则「{other.get('name') or '未命名规则'}」了：一条兜底规则就够用了；要换兜底，先把原来那条的「兜底」取消再保存",
+                )
+        match = r.get("match") if isinstance(r.get("match"), dict) else {}
+        sources = match.get("sources") or []
+        if not isinstance(sources, list):
+            add("match.sources", "invalid_sources", "来源列表格式不正确")
+            sources = []
+        for i, s in enumerate(sources):
+            if not isinstance(s, dict) or s.get("kind") not in ("private", "group") or not isinstance(s.get("id"), str):
+                add(f"match.sources[{i}]", "invalid_source", f"第 {i + 1} 个来源格式不正确（只能是好友或群聊）")
+        types = match.get("types") or []
+        if not isinstance(types, list):
+            add("match.types", "invalid_types", "消息类型列表格式不正确")
+            types = []
+        for i, t in enumerate(types):
+            if t not in ("text", "image", "video_card", "emoji", "voice", "other"):
+                add(f"match.types[{i}]", "invalid_type", f"消息类型不正确：{t}")
+        for key, label in (("keywords_include", "包含关键词"), ("keywords_exclude", "排除关键词")):
+            kws = match.get(key)
+            if kws is None:
+                continue
+            if not isinstance(kws, list):
+                add(f"match.{key}", "invalid_keywords", f"{label}格式不正确")
+                continue
+            if len(kws) > 10:
+                add(f"match.{key}", "too_many_keywords", f"{label}最多 10 个")
+            for i, item in enumerate(kws):
+                if not isinstance(item, str) or not item.strip():
+                    add(f"match.{key}[{i}]", "invalid_keywords", f"{label}不能有空白项")
+                elif len(item.strip()) > 30:
+                    add(f"match.{key}[{i}]", "keyword_too_long", f"{label}「{item.strip()[:10]}…」太长（最多 30 个字）")
+        items = r.get("targets")
+        if not isinstance(items, list):
+            add("targets", "invalid_targets", "目标列表格式不正确")
+            items = []
+        if not items:
+            add("targets", "no_targets", "请至少添加一个转发目标")
+        targets = {t["id"]: t for t in list(self.state["targets"]) + list(extra_targets or [])}
+        templates = {t["id"]: t for t in self.state["templates"]}
+        pt_all = self._platform_types()
+        seen: set[str] = set()
+        for i, t in enumerate(items):
+            base = f"targets[{i}]"
+            if not isinstance(t, dict):
+                add(base, "invalid_target", f"第 {i + 1} 个目标格式不正确")
+                continue
+            if t.get("adapter_id"):
+                # 手动填写的目标（还没变成目标资源）：平台 + 类型 + 群号 / QQ 号
+                ad = str(t.get("adapter_id") or "")
+                kind = str(t.get("kind") or "")
+                value = str(t.get("target_id") or "").strip()
+                if not ad or ad not in pt_all:
+                    add(base, "adapter_missing", f"第 {i + 1} 个目标的平台「{ad or '未填写'}」在 AstrBot 里不可用，请换一个平台")
+                if kind not in ("group", "private"):
+                    add(base, "invalid_target_kind", f"第 {i + 1} 个目标的类型不正确（只能是群聊或私聊）")
+                if not value:
+                    add(base, "target_missing", f"第 {i + 1} 个目标缺少群号或 QQ 号")
+                elif not value.isdigit():
+                    add(base, "target_invalid", f"第 {i + 1} 个目标的群号 / QQ 号只能是数字")
+                ikey = f"in:{ad}|{kind}|{value}"
+                if value and ikey in seen:
+                    add(base, "target_duplicate", f"第 {i + 1} 个目标和前面的重复了，同一个目标只需要加一次")
+                seen.add(ikey)
+                tpl_id = str(t.get("template_id") or "").strip()
+                if tpl_id and tpl_id not in templates:
+                    add(f"{base}.template_id", "template_missing", f"第 {i + 1} 个目标指定的模板不存在（可能已经删除），请重新选择")
+                elif mode != "draft" and tpl_id and tpl_id in templates and tpl_core is not None and value.isdigit():
+                    ptype = pt_all.get(ad, "")
+                    official = ptype.lower().startswith("qq_official")
+                    max_media = 1 if official else int(self.state["settings"].get("max_media_per_batch", 9) or 9)
+                    errs, _ = tpl_core.split_issues(
+                        tpl_core.validate_template(
+                            templates[tpl_id],
+                            platform_type=ptype,
+                            max_media=max_media,
+                            max_length=int(self.state["settings"].get("max_message_length", 1000) or 1000),
+                        )
+                    )
+                    for err in errs:
+                        add(
+                            f"{base}.template_id",
+                            str(err.get("code") or "template_invalid"),
+                            f"模板「{templates[tpl_id].get('name') or tpl_id}」不能用：{err.get('message', '')}",
+                        )
+                continue
+            tid = str(t.get("target_id") or "").strip()
+            if not tid:
+                add(base, "target_missing", f"第 {i + 1} 个目标缺少目标编号")
+                continue
+            if tid in seen:
+                add(base, "target_duplicate", f"第 {i + 1} 个目标和前面的重复了，同一个目标只需要加一次")
+                continue
+            seen.add(tid)
+            res = targets.get(tid)
+            if res is None:
+                add(base, "target_missing", f"第 {i + 1} 个目标找不到（可能已经删除），请重新选择")
+                continue
+            label = res.get("display_name") or res.get("value") or tid
+            if res.get("draft") or not str(res.get("value") or "").strip():
+                add(base, "target_draft", f"目标「{label}」还没填完（草稿目标不能用在规则里）")
+            elif not res.get("enabled", True):
+                add(base, "target_disabled", f"目标「{label}」已停用，请先启用或换一个目标")
+            adapter = str(res.get("adapter") or "")
+            pt = self._platform_types()
+            if adapter and adapter not in pt:
+                add(base, "adapter_missing", f"目标「{label}」的平台「{adapter}」在 AstrBot 里不可用，请换一个目标")
+            tpl_id = str(t.get("template_id") or "").strip()
+            effective = tpl_id or str(res.get("default_template_id") or "")
+            if tpl_id and tpl_id not in templates:
+                add(f"{base}.template_id", "template_missing", f"第 {i + 1} 个目标指定的模板不存在（可能已经删除），请重新选择")
+            elif mode != "draft" and effective and effective in templates and tpl_core is not None:
+                ptype = pt.get(adapter, "")
+                official = ptype.lower().startswith("qq_official")
+                max_media = 1 if official else int(self.state["settings"].get("max_media_per_batch", 9) or 9)
+                errs, _ = tpl_core.split_issues(
+                    tpl_core.validate_template(
+                        templates[effective],
+                        platform_type=ptype,
+                        max_media=max_media,
+                        max_length=int(self.state["settings"].get("max_message_length", 1000) or 1000),
+                    )
+                )
+                for err in errs:
+                    add(
+                        f"{base}.template_id" if tpl_id else base,
+                        str(err.get("code") or "template_invalid"),
+                        f"模板「{templates[effective].get('name') or effective}」不能用：{err.get('message', '')}",
+                    )
+        return errors
+
+    def save_rule(self, body: dict) -> dict:
+        """新建或修改一条规则（单条保存）；失败返回 {ok:false, issues, errors}。"""
+        raw = body.get("rule") if isinstance(body.get("rule"), dict) else body
+        if not isinstance(raw, dict):
+            return {
+                "ok": False,
+                "detail": "规则没有保存，请检查下面的问题",
+                "issues": ["规则格式不正确"],
+                "errors": [{"path": "", "code": "invalid", "message": "规则格式不正确"}],
+            }
+        with self.lock:
+            data = copy.deepcopy(raw)
+            rid = str(data.get("id") or "").strip()
+            is_new = not rid
+            if not rid:
+                rid = f"route_{uuid.uuid4().hex[:10]}"
+            data["id"] = rid
+            data["name"] = str(data.get("name") or "").strip()
+            data["enabled"] = bool(data.get("enabled", True))
+            data["fallback"] = bool(data.get("fallback", False))
+            # 手动填写的目标：先换成目标资源（已存在就复用；不存在等校验通过后再加进资源库）
+            created_targets: list[dict] = []
+            raw_targets = data.get("targets") if isinstance(data.get("targets"), list) else []
+            normalized: list = []
+            for t in raw_targets:
+                if isinstance(t, dict) and t.get("adapter_id") and str(t.get("target_id") or "").strip():
+                    ad = str(t.get("adapter_id") or "")
+                    kind = str(t.get("kind") or "group")
+                    value = str(t.get("target_id") or "").strip()
+                    existing = next(
+                        (
+                            x
+                            for x in list(self.state["targets"]) + created_targets
+                            if x.get("adapter") == ad and x.get("kind") == kind and str(x.get("value")) == value
+                        ),
+                        None,
+                    )
+                    if existing is None:
+                        existing = {
+                            "id": f"tgt_{uuid.uuid4().hex[:10]}",
+                            "adapter": ad,
+                            "kind": kind,
+                            "value": value,
+                            "display_name": str(t.get("display_name") or "").strip(),
+                            "remark": "",
+                            "enabled": True,
+                            "draft": False,
+                            "default_template_id": "",
+                            "last_test_at": 0,
+                            "last_test_ok": None,
+                        }
+                        created_targets.append(existing)
+                    normalized.append({"target_id": existing["id"], "template_id": str(t.get("template_id") or "").strip()})
+                else:
+                    normalized.append(t)
+            data["targets"] = normalized
+            mode = "draft" if str(body.get("mode") or "").lower() == "draft" or not data["enabled"] else "enable"
+            errors = self._rule_errors(data, exclude_id=rid, mode=mode, extra_targets=created_targets)
+            if errors:
+                return {
+                    "ok": False,
+                    "detail": "规则没有保存，请检查下面的问题",
+                    "issues": [e["message"] for e in errors],
+                    "errors": errors,
+                }
+            m = data.get("match") if isinstance(data.get("match"), dict) else {}
+
+            def clean_kw(value) -> list[str]:
+                out: list[str] = []
+                for k in value if isinstance(value, list) else []:
+                    text = str(k or "").strip()
+                    if text and text not in out:
+                        out.append(text)
+                return out
+
+            clean = {
+                "id": rid,
+                "name": data["name"],
+                "enabled": data["enabled"],
+                "fallback": data["fallback"],
+                "match": {
+                    "sources": [
+                        {"kind": str(s.get("kind")), "id": str(s.get("id") or "").strip()}
+                        for s in (m.get("sources") or [])
+                        if isinstance(s, dict)
+                    ],
+                    "types": [str(t) for t in (m.get("types") or []) if isinstance(t, str)],
+                    "keywords_include": clean_kw(m.get("keywords_include")),
+                    "keywords_exclude": clean_kw(m.get("keywords_exclude")),
+                },
+                "targets": [
+                    {
+                        "target_id": str(t.get("target_id") or "").strip(),
+                        "template_id": str(t.get("template_id") or "").strip(),
+                    }
+                    for t in (data.get("targets") or [])
+                    if isinstance(t, dict)
+                ],
+            }
+            if created_targets:
+                self.state["targets"].extend(created_targets)
+            # 修改已有规则时留在原位置；新规则插在兜底规则前面；兜底规则始终排最后
+            current = list(self.state["rules"])
+            pos = next((i for i, r in enumerate(current) if r.get("id") == rid), -1)
+            if pos >= 0:
+                current[pos] = clean
+            else:
+                fb_at = next((i for i, r in enumerate(current) if r.get("fallback")), len(current))
+                current.insert(fb_at, clean)
+            ordered = [r for r in current if not r.get("fallback")] + [r for r in current if r.get("fallback")]
+            self.state["rules"] = ordered
+            detail = "新规则已保存，立即生效" if is_new else "规则已保存，立即生效"
+            if clean["fallback"]:
+                detail += "（兜底规则固定排在最后）"
+            elif not clean["enabled"]:
+                detail = "规则已保存（当前是停用状态，不会转发）"
+            return {
+                "ok": True,
+                "detail": detail,
+                "rule": copy.deepcopy(clean),
+                "rules": copy.deepcopy(ordered),
+                "issues": [],
+                "errors": [],
+            }
+
+    def delete_rule(self, body: dict) -> dict:
+        rid = str(body.get("id") or body.get("rule_id") or "").strip()
+        with self.lock:
+            if not any(r.get("id") == rid for r in self.state["rules"]):
+                return {"ok": False, "detail": "找不到这条规则（可能已经删除）", "issues": ["找不到这条规则（可能已经删除）"]}
+            self.state["rules"] = [r for r in self.state["rules"] if r.get("id") != rid]
+            return {"ok": True, "detail": "规则已删除", "rules": copy.deepcopy(self.state["rules"])}
+
+    def reorder_rules(self, body: dict) -> dict:
+        ids = body.get("ids") if body.get("ids") is not None else body.get("order")
+        with self.lock:
+            cur = [r.get("id") for r in self.state["rules"]]
+            if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
+                return {"ok": False, "detail": "规则顺序没有保存", "issues": ["规则顺序格式不正确"]}
+            if len(ids) != len(cur) or sorted(ids) != sorted(cur):
+                return {
+                    "ok": False,
+                    "detail": "规则列表已经变了，请刷新后再调整顺序",
+                    "issues": ["规则列表已经变了，请刷新后再调整顺序"],
+                }
+            by_id = {r["id"]: r for r in self.state["rules"]}
+            ordered = [by_id[i] for i in ids]
+            fb_pos = [i for i, r in enumerate(ordered) if r.get("fallback")]
+            if fb_pos and fb_pos[-1] != len(ordered) - 1:
+                return {
+                    "ok": False,
+                    "detail": "兜底规则必须排在最后",
+                    "issues": ["兜底规则必须排在最后，不能移到其它规则前面"],
+                }
+            self.state["rules"] = ordered
+            return {"ok": True, "detail": "规则顺序已保存，立即生效", "rules": copy.deepcopy(ordered)}
+
+    def test_rule(self, body: dict) -> dict:
+        rid = str(body.get("id") or body.get("rule_id") or "").strip()
+        with self.lock:
+            self._tick()
+            rule = next((r for r in self.state["rules"] if r.get("id") == rid), None)
+            if rule is None:
+                return {"ok": False, "detail": "找不到这条规则（可能已经删除）"}
+            if self.state["account"]["state"] != "online":
+                return {"ok": False, "detail": "还没有登录抖音，登录后才能测试发送"}
+            targets = {t["id"]: t for t in self.state["targets"]}
+            names: list[str] = []
+            fails: list[str] = []
+            for t in rule.get("targets") or []:
+                res = targets.get(str(t.get("target_id") or "")) if isinstance(t, dict) else None
+                if res is None or res.get("draft") or not res.get("enabled", True):
+                    continue
+                label = res.get("display_name") or res.get("value") or res["id"]
+                if str(res.get("value")) == "123456789":
+                    fails.append(f"{label}：对方群还没有拉机器人进群")
+                else:
+                    names.append(label)
+            if not names and not fails:
+                return {"ok": False, "detail": "这条规则现在没有能发送的目标（目标不存在、未填完或已停用），请先改好规则再测试"}
+            if names:
+                self.state["events"].insert(
+                    0,
+                    {
+                        "ts": _now(),
+                        "kind": "forwarded",
+                        "kind_text": "已送达",
+                        "ok": True,
+                        "summary": f"本地预览：模拟发送测试消息到 {'、'.join(names)}",
+                        "detail": {"message_id": "test", "route_id": rid, "target": "", "attempts": 1},
+                    },
+                )
+            if fails:
+                return {
+                    "ok": False,
+                    "detail": f"已发到 {len(names)} 个目标，{len(fails)} 个失败：" + "；".join(fails),
+                    "sent": len(names),
+                    "failed": len(fails),
+                }
+            return {
+                "ok": True,
+                "detail": f"本地预览：不会真的发出。测试消息已发到 {'、'.join(names)}，请到那边看看收到没有。",
+                "sent": len(names),
+                "failed": 0,
+            }
 
     # ---- 目标资源 ----
     def targets(self) -> dict:
@@ -1944,6 +2315,10 @@ class Handler(BaseHTTPRequestHandler):
                 "account/logout": m.logout,
                 "account/reconnect": m.reconnect,
                 "rules": lambda: m.save_rules(body),
+                "rules/save": lambda: m.save_rule(body),
+                "rules/delete": lambda: m.delete_rule(body),
+                "rules/reorder": lambda: m.reorder_rules(body),
+                "rules/test": lambda: m.test_rule(body),
                 "settings": lambda: m.save_settings(body),
                 "recovery/run": m.recover,
                 "test/send": lambda: m.test_send(body),

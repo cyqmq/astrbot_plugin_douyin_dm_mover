@@ -150,8 +150,20 @@ class SourceRef:
 
 @dataclass
 class Match:
-    sources: list[SourceRef] = field(default_factory=list)  # 空 = 全部来源
+    sources: list[SourceRef] = field(default_factory=list)  # 空 = 全部来源；id 为空 = 这一类全部（所有私聊 / 所有群聊）
     types: list[str] = field(default_factory=list)  # 空 = 全部类型
+    keywords_include: list[str] = field(default_factory=list)  # 消息文字里出现任意一个才算命中
+    keywords_exclude: list[str] = field(default_factory=list)  # 消息文字里出现任意一个就不命中
+
+
+def _clean_keywords(value: Any) -> list[str]:
+    """关键词列表清洗：去空白、去空项、去重（保持顺序）。"""
+    out: list[str] = []
+    for item in value if isinstance(value, list) else []:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
 
 
 @dataclass
@@ -257,6 +269,8 @@ class Route:
             "match": {
                 "sources": [{"kind": s.kind, "id": s.id} for s in self.match.sources],
                 "types": list(self.match.types),
+                "keywords_include": list(self.match.keywords_include),
+                "keywords_exclude": list(self.match.keywords_exclude),
             },
             # 持久化写法是「目标资源引用」；没有引用时退回旧的内嵌写法（兼容从旧数据直接加载的规则）
             "targets": [
@@ -272,8 +286,9 @@ class Route:
         m = data.get("match") if isinstance(data.get("match"), dict) else {}
         sources: list[SourceRef] = []
         for s in m.get("sources") or []:
-            if isinstance(s, dict) and s.get("kind") in SOURCE_KINDS and str(s.get("id") or ""):
-                sources.append(SourceRef(kind=str(s["kind"]), id=str(s["id"])))
+            # id 为空串 = 这一类全部（所有私聊 / 所有群聊），是合法写法；缺少 id 字段的旧脏数据仍然跳过
+            if isinstance(s, dict) and s.get("kind") in SOURCE_KINDS and "id" in s and isinstance(s.get("id"), str):
+                sources.append(SourceRef(kind=str(s["kind"]), id=str(s["id"]).strip()))
         refs: list[RouteTarget] = []
         inline: list[TargetRef] = []
         for t in data.get("targets") or []:
@@ -299,7 +314,12 @@ class Route:
             name=str(data.get("name") or "未命名规则"),
             enabled=bool(data.get("enabled", True)),
             fallback=bool(data.get("fallback", False)),
-            match=Match(sources=sources, types=types),
+            match=Match(
+                sources=sources,
+                types=types,
+                keywords_include=_clean_keywords(m.get("keywords_include")),
+                keywords_exclude=_clean_keywords(m.get("keywords_exclude")),
+            ),
             target_refs=refs,
             targets=inline,
         )
